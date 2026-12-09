@@ -1,0 +1,524 @@
+//! RustV M6 userspace protocol (shared by init, seat,
+//! initctl, and the host manifest compiler).
+//!
+//! Three things live here, and only here, so the kernel, the
+//! userspace programs, and the host tooling cannot drift apart:
+//!
+//! 1. **The manifest** (`Manifest` / `Service` / `Restart`):
+//!    the services PID 1 starts, in TOML on disk, compiled by
+//!    `manifest-gen` into a postcard blob the kernel embeds.
+//!    Init deserializes the blob at boot; a malformed blob
+//!    means the rescue shell, never a panic.
+//! 2. **The initctl IPC messages** (`InitMsg` / `InitReply`):
+//!    postcard over the mailbox. `InitMsg` is the payload of a
+//!    `MailboxMsg`; the kernel stamps the sender pid and its
+//!    capability summary onto the envelope, so init can trust
+//!    `sender_caps` without the sender ever touching it.
+//! 3. **The `MailboxMsg` envelope** (`MailboxMsg::HEADER_LEN`
+//!    = 9, `parse` / `build`): `sender_pid` u32 LE,
+//!    `sender_caps` u32 LE, `len` u8, then the payload. The
+//!    kernel writes the identical layout (`write_mailbox_envelope`
+//!    in `syscall.rs`); both sides pin it with host tests.
+//!
+//! Syscall numbers are mirrored here from the kernel's
+//! `syscall.rs` (the kernel cannot be a dependency of
+//! userspace, and a second definition is how a drift silently
+//! breaks every program — both sides pin the numbers with
+//! host tests, so a drift fails loudly in one of them).
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------
+// Syscall numbers (mirrored from kernel/src/syscall.rs).
+// ---------------------------------------------------------------------
+
+pub const SYS_READ: u64 = 0;
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_YIELD: u64 = 24;
+pub const SYS_GETPID: u64 = 39;
+pub const SYS_SPAWN: u64 = 57;
+pub const SYS_EXIT: u64 = 60;
+pub const SYS_UPTIME: u64 = 1000;
+pub const SYS_MSG_SEND: u64 = 1001;
+pub const SYS_MSG_RECV: u64 = 1002;
+pub const SYS_MSG_TRY_RECV: u64 = 1003;
+pub const SYS_PING: u64 = 1004;
+pub const SYS_INPUT_POLL: u64 = 1005;
+pub const SYS_FB_TAKEOVER: u64 = 1006;
+pub const SYS_FB_BLIT: u64 = 1007;
+pub const SYS_SURFACE_SUBMIT: u64 = 1008;
+pub const SYS_SURFACE_DESTROY: u64 = 1009;
+pub const SYS_SURFACE_READ: u64 = 1010;
+pub const SYS_FOCUS_SET: u64 = 1011;
+pub const SYS_TASK_LIST: u64 = 1012;
+pub const SYS_MSG_RECV_STAMPED: u64 = 1013;
+pub const SYS_MSG_TRY_RECV_STAMPED: u64 = 1014;
+pub const SYS_REGISTER_NAME: u64 = 1015;
+pub const SYS_LOOKUP_NAME: u64 = 1016;
+pub const SYS_SPAWN_CAPS: u64 = 1017;
+pub const SYS_HANDLE_GRANT: u64 = 1018;
+pub const SYS_SESSION_SWITCH: u64 = 1019;
+pub const SYS_TERMINATE: u64 = 1020;
+
+/// Errnos the userspace programs check for (Linux numbers,
+/// as the kernel returns them negated).
+pub const EPERM: i64 = 1;
+pub const ENOENT: i64 = 2;
+pub const ESRCH: i64 = 3;
+pub const EAGAIN: i64 = 11;
+pub const ENOMEM: i64 = 12;
+pub const EFAULT: i64 = 14;
+pub const EBUSY: i64 = 16;
+pub const EEXIST: i64 = 17;
+pub const EINVAL: i64 = 22;
+
+/// Handle objects (mirrored from kernel/src/handles.rs —
+/// the seat grants these, so the numbers must match).
+pub const OBJ_GPU: u8 = 1;
+pub const OBJ_INPUT: u8 = 2;
+pub const OBJ_INIT_CONTROL: u8 = 3;
+
+/// Handle rights (mirrored from kernel/src/handles.rs).
+pub const RIGHT_READ: u8 = 0x01;
+pub const RIGHT_WRITE: u8 = 0x02;
+pub const RIGHT_GRANT: u8 = 0x04;
+pub const RIGHT_REVOKE: u8 = 0x08;
+
+/// Maximum bytes in one mailbox message (the kernel's bound).
+pub const MAILBOX_MSG_MAX: usize = 256;
+/// Maximum messages in one task's mailbox (the kernel's bound).
+pub const MAILBOX_CAP: usize = 8;
+
+// ---------------------------------------------------------------------
+// Capability bits (one vocabulary — see kernel/src/handles.rs).
+// ---------------------------------------------------------------------
+
+pub const CAP_INIT_CONTROL: u32 = 1 << 0;
+pub const CAP_GPU_GRANT: u32 = 1 << 1;
+pub const CAP_INPUT_GRANT: u32 = 1 << 2;
+pub const CAP_GPU_REVOKE: u32 = 1 << 3;
+pub const CAP_INPUT_REVOKE: u32 = 1 << 4;
+
+/// The capability names a manifest may use, and the bit each
+/// one maps to. `"gpu"` / `"input"` are device-access caps:
+/// they are NOT spawn caps — the seat grants those as derived
+/// handles, so a manifest that asks for them is an error (the
+/// compiler rejects it, loudly, instead of silently minting a
+/// handle the seat should own).
+pub fn cap_bit(name: &str) -> Option<u32> {
+    match name {
+        "init-control" => Some(CAP_INIT_CONTROL),
+        "gpu-grant" => Some(CAP_GPU_GRANT),
+        "input-grant" => Some(CAP_INPUT_GRANT),
+        "gpu-revoke" => Some(CAP_GPU_REVOKE),
+        "input-revoke" => Some(CAP_INPUT_REVOKE),
+        _ => None,
+    }
+}
+
+/// True when `name` is a device-access cap (`"gpu"` /
+/// `"input"`): valid in a service's grant list, never as a
+/// spawn cap. `manifest-gen` rejects it in `capabilities`
+/// with a message pointing at the seat instead.
+pub fn is_device_cap(name: &str) -> bool {
+    matches!(name, "gpu" | "input")
+}
+
+// ---------------------------------------------------------------------
+// The manifest (R1).
+// ---------------------------------------------------------------------
+
+/// A service's restart policy (the manifest's `restart`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Restart {
+    /// Never restart: a stopped service stays stopped.
+    Never,
+    /// Restart when it exits non-zero or faults; a clean
+    /// exit (0) stays stopped.
+    #[default]
+    OnFailure,
+    /// Always restart, unless it was stopped by `initctl stop`
+    /// (a manual stop is never respawned — the old tree's
+    /// initctl semantics).
+    Always,
+}
+
+/// One service in the manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Service {
+    /// The service name: its spawn-table name, its mailbox
+    /// alias, and the name `initctl` addresses it by.
+    pub name: String,
+    /// The program to exec (a spawn-table name; usually the
+    /// same as `name`).
+    pub exec: String,
+    /// Arguments (spawned programs ignore argv in M6 — the
+    /// field is reserved for the day they do not; a manifest
+    /// that sets it is an error until then).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Restart policy (default `on-failure`).
+    #[serde(default)]
+    pub restart: Restart,
+    /// Spawn capabilities, by name (`"init-control"`,
+    /// `"gpu-grant"`, …). Device caps (`"gpu"`, `"input"`)
+    /// are rejected here — the seat grants those.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Services that must be running before this one starts
+    /// (an ordering edge, not a dependency check — init waits
+    /// for the named service's `ready` message).
+    #[serde(default)]
+    pub after: Vec<String>,
+    /// Services that should be started, but this one does not
+    /// wait for them (reserved for the dependency work after
+    /// M6; a manifest that sets it is an error until then).
+    #[serde(default)]
+    pub wants: Vec<String>,
+}
+
+/// The whole manifest: the services PID 1 starts, in
+/// `services.toml` order (the order is the spawn order when
+/// no `after` edge says otherwise).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Manifest {
+    #[serde(default)]
+    pub services: Vec<Service>,
+}
+
+impl Manifest {
+    /// The service named `name`, if the manifest declares it.
+    pub fn service(&self, name: &str) -> Option<&Service> {
+        self.services.iter().find(|s| s.name == name)
+    }
+
+    /// Validate the manifest the way `manifest-gen` does
+    /// (init re-checks the compiled blob with the same rules,
+    /// so a hand-built blob cannot smuggle a bad service in):
+    /// names are non-empty and unique, exec is non-empty,
+    /// `args`/`wants` are empty (reserved), capabilities are
+    /// known spawn caps (never device caps), and every `after`
+    /// names a service that exists. Returns the first problem
+    /// as a human-readable string.
+    pub fn validate(&self) -> Result<(), String> {
+        for (i, s) in self.services.iter().enumerate() {
+            if s.name.is_empty() {
+                return Err(format!("service {i}: empty name"));
+            }
+            if s.name.len() > 16 {
+                return Err(format!("service '{}': name longer than 16 bytes", s.name));
+            }
+            if self.services[..i].iter().any(|o| o.name == s.name) {
+                return Err(format!("service '{}': duplicate name", s.name));
+            }
+            if s.exec.is_empty() {
+                return Err(format!("service '{}': empty exec", s.name));
+            }
+            if !s.args.is_empty() {
+                return Err(format!(
+                    "service '{}': args are reserved in M6 (spawn ignores argv)",
+                    s.name
+                ));
+            }
+            if !s.wants.is_empty() {
+                return Err(format!(
+                    "service '{}': wants is reserved in M6",
+                    s.name
+                ));
+            }
+            for c in &s.capabilities {
+                if is_device_cap(c) {
+                    return Err(format!(
+                        "service '{}': capability '{}' is a device cap — \
+                         the seat grants it, it is not a spawn cap",
+                        s.name, c
+                    ));
+                }
+                if cap_bit(c).is_none() {
+                    return Err(format!(
+                        "service '{}': unknown capability '{}'",
+                        s.name, c
+                    ));
+                }
+            }
+            for a in &s.after {
+                if self.service(a).is_none() {
+                    return Err(format!(
+                        "service '{}': after '{}' names no service",
+                        s.name, a
+                    ));
+                }
+                if a == &s.name {
+                    return Err(format!(
+                        "service '{}': after itself",
+                        s.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The spawn-cap bits for `service` (its `capabilities`,
+    /// mapped through `cap_bit`; validated names only).
+    pub fn caps_for(&self, service: &Service) -> u32 {
+        service
+            .capabilities
+            .iter()
+            .filter_map(|c| cap_bit(c))
+            .fold(0, |acc, b| acc | b)
+    }
+}
+
+// ---------------------------------------------------------------------
+// The stamped mailbox envelope (R4).
+// ---------------------------------------------------------------------
+
+/// The `MailboxMsg` wire envelope: `sender_pid` u32 LE,
+/// `sender_caps` u32 LE, `len` u8, then the payload. Nine
+/// header bytes, fixed layout, no padding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxMsg {
+    /// The kernel-stamped sender pid (0 = the kernel itself).
+    pub sender_pid: u32,
+    /// The kernel-stamped capability summary of the sender.
+    pub sender_caps: u32,
+    /// The payload bytes.
+    pub payload: Vec<u8>,
+}
+
+impl MailboxMsg {
+    /// Header length in bytes.
+    pub const HEADER_LEN: usize = 9;
+
+    /// Parse a stamped receive buffer (`9 + len` bytes) into
+    /// the envelope. `None` when the buffer is too short for
+    /// its own declared length.
+    pub fn parse(buf: &[u8]) -> Option<MailboxMsg> {
+        if buf.len() < Self::HEADER_LEN {
+            return None;
+        }
+        let sender_pid = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let sender_caps = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let len = buf[8] as usize;
+        if buf.len() < Self::HEADER_LEN + len {
+            return None;
+        }
+        Some(MailboxMsg {
+            sender_pid,
+            sender_caps,
+            payload: buf[Self::HEADER_LEN..Self::HEADER_LEN + len].to_vec(),
+        })
+    }
+
+    /// Build the wire bytes for a message (what the kernel
+    /// writes into the receiver's buffer). Userspace builds
+    /// one only for tests — on the wire the kernel is the only
+    /// writer of the envelope.
+    pub fn build(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::HEADER_LEN + self.payload.len());
+        out.extend_from_slice(&self.sender_pid.to_le_bytes());
+        out.extend_from_slice(&self.sender_caps.to_le_bytes());
+        out.push(self.payload.len() as u8);
+        out.extend_from_slice(&self.payload);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------
+// The initctl IPC protocol (postcard over the mailbox).
+// ---------------------------------------------------------------------
+
+/// A command to PID 1 (the payload of a `MailboxMsg` sent to
+/// init). Postcard-serialized; the kernel's envelope stamps
+/// the sender, so init checks `sender_caps` for the mutating
+/// commands instead of trusting anything in the payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InitMsg {
+    /// Start a stopped service (by manifest name).
+    Start { name: String },
+    /// Stop a running service (by manifest name). A manual
+    /// stop is never respawned, even under `Always`.
+    Stop { name: String },
+    /// Stop, then start again (a restart counts as a restart,
+    /// not a manual stop).
+    Restart { name: String },
+    /// Ask for the status of every service.
+    Status,
+    /// Ask for the status of one service.
+    StatusOne { name: String },
+    /// Ask init to shut the system down (a halt; the kernel
+    /// parks). Requires `InitControl`.
+    Shutdown,
+    /// Ask for a session switch: init forwards it to the seat,
+    /// the seat bumps the session generation (revoking every
+    /// derived handle of the old generation) and re-grants the
+    /// live services under the new one. Requires `InitControl`.
+    SessionSwitch,
+}
+
+/// One service's status, as init reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub name: String,
+    /// `"running"`, `"stopped"`, `"starting"`, or `"failed"`.
+    pub state: String,
+    /// The live pid, or 0 when not running.
+    pub pid: u32,
+    /// Restarts since boot (a manual stop does not count).
+    pub restarts: u32,
+    /// The last exit code, or -1 when it never ran / never exited.
+    pub last_exit: i32,
+}
+
+/// PID 1's reply to an `InitMsg`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InitReply {
+    /// The command succeeded.
+    Ok,
+    /// The status of every service.
+    StatusAll(Vec<ServiceStatus>),
+    /// The status of one service.
+    StatusOne(ServiceStatus),
+    /// The command failed: a human-readable reason.
+    Err(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn syscall_numbers_match_the_kernel() {
+        assert_eq!(SYS_READ, 0);
+        assert_eq!(SYS_WRITE, 1);
+        assert_eq!(SYS_YIELD, 24);
+        assert_eq!(SYS_GETPID, 39);
+        assert_eq!(SYS_SPAWN, 57);
+        assert_eq!(SYS_EXIT, 60);
+        assert_eq!(SYS_UPTIME, 1000);
+        assert_eq!(SYS_MSG_SEND, 1001);
+        assert_eq!(SYS_MSG_RECV, 1002);
+        assert_eq!(SYS_MSG_TRY_RECV, 1003);
+        assert_eq!(SYS_MSG_RECV_STAMPED, 1013);
+        assert_eq!(SYS_MSG_TRY_RECV_STAMPED, 1014);
+        assert_eq!(SYS_REGISTER_NAME, 1015);
+        assert_eq!(SYS_LOOKUP_NAME, 1016);
+        assert_eq!(SYS_SPAWN_CAPS, 1017);
+        assert_eq!(SYS_HANDLE_GRANT, 1018);
+        assert_eq!(SYS_SESSION_SWITCH, 1019);
+        assert_eq!(SYS_TERMINATE, 1020);
+    }
+
+    #[test]
+    fn mailbox_envelope_round_trips() {
+        let m = MailboxMsg {
+            sender_pid: 4,
+            sender_caps: CAP_INIT_CONTROL,
+            payload: b"hello".to_vec(),
+        };
+        let wire = m.build();
+        assert_eq!(wire.len(), 9 + 5);
+        let back = MailboxMsg::parse(&wire).unwrap();
+        assert_eq!(back, m);
+        // A truncated buffer is None, not a panic.
+        assert!(MailboxMsg::parse(&wire[..8]).is_none());
+        assert!(MailboxMsg::parse(&wire[..10]).is_none());
+        // A lying length byte is None.
+        let mut lying = wire.clone();
+        lying[8] = 200;
+        assert!(MailboxMsg::parse(&lying).is_none());
+    }
+
+    #[test]
+    fn init_protocol_round_trips_through_postcard() {
+        let msg = InitMsg::Restart {
+            name: "compositor".into(),
+        };
+        let bytes = postcard::to_allocvec(&msg).unwrap();
+        let back: InitMsg = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, msg);
+        let reply = InitReply::StatusAll(alloc::vec![ServiceStatus {
+            name: "sh".into(),
+            state: "running".into(),
+            pid: 4,
+            restarts: 1,
+            last_exit: -1,
+        }]);
+        let bytes = postcard::to_allocvec(&reply).unwrap();
+        let back: InitReply = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, reply);
+    }
+
+    #[test]
+    fn manifest_validates_names_caps_and_after_edges() {
+        let mut m = Manifest::default();
+        m.services.push(Service {
+            name: "sh".into(),
+            exec: "sh".into(),
+            args: vec![],
+            restart: Restart::Always,
+            capabilities: vec![],
+            after: vec![],
+            wants: vec![],
+        });
+        assert!(m.validate().is_ok());
+        // Duplicate name.
+        m.services.push(Service {
+            name: "sh".into(),
+            exec: "sh".into(),
+            args: vec![],
+            restart: Restart::Never,
+            capabilities: vec![],
+            after: vec![],
+            wants: vec![],
+        });
+        assert!(m.validate().is_err());
+        m.services.pop();
+        // Unknown capability.
+        m.services[0].capabilities.push("teleport".into());
+        assert!(m.validate().is_err());
+        m.services[0].capabilities.clear();
+        // Device cap as a spawn cap.
+        m.services[0].capabilities.push("gpu".into());
+        assert!(m.validate().is_err());
+        m.services[0].capabilities.clear();
+        // After an unknown service.
+        m.services[0].after.push("ghost".into());
+        assert!(m.validate().is_err());
+        m.services[0].after.clear();
+        // After itself.
+        m.services[0].after.push("sh".into());
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn cap_bits_map_one_way() {
+        assert_eq!(cap_bit("init-control"), Some(CAP_INIT_CONTROL));
+        assert_eq!(cap_bit("gpu-grant"), Some(CAP_GPU_GRANT));
+        assert_eq!(cap_bit("gpu"), None, "device caps are not spawn caps");
+        assert!(is_device_cap("gpu"));
+        assert!(is_device_cap("input"));
+        assert!(!is_device_cap("gpu-grant"));
+    }
+
+    #[test]
+    fn handle_objects_and_rights_match_the_kernel() {
+        assert_eq!(OBJ_GPU, 1);
+        assert_eq!(OBJ_INPUT, 2);
+        assert_eq!(OBJ_INIT_CONTROL, 3);
+        assert_eq!(RIGHT_READ, 0x01);
+        assert_eq!(RIGHT_WRITE, 0x02);
+        assert_eq!(RIGHT_GRANT, 0x04);
+        assert_eq!(RIGHT_REVOKE, 0x08);
+    }
+}

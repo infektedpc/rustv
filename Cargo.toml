@@ -1,0 +1,21 @@
+[workspace]
+members = [
+    "kernel",
+    "userspace/proto",
+    "userspace/rt",
+    "userspace/init",
+    "userspace/seat",
+    "userspace/initctl",
+]
+# The manifest compiler is a host tool with its own workspace
+# (it uses std + files; it cannot build for the riscv64
+# bare-metal target). It is excluded here and built from its
+# own directory.
+exclude = ["tools/manifest-gen"]
+resolver = "2"
+
+[profile.dev]
+debug = true
+
+[profile.release]
+debug = false

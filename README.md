@@ -1,0 +1,151 @@
+# RustV (fresh) — a pure Rust RISC-V 64 kernel
+
+A from-scratch rewrite of the RustV kernel. The forked tree
+(`~/workspace/rustv/`, 35 repos, RustOS round-11 gate tree) grew a
+null-trap / corrupted-`ra` fault in its switch/trap/yield design
+that survived 14 diag rounds; Joel chose a fresh kernel with the
+fault's lessons baked in as design rules from day one. The old
+tree stays intact and bootable — nothing here touches it.
+
+M1 status: **boot-proven on Joel's real QEMU** (three lines,
+2026-12-08). M2 status: **boots under the emulator with heap +
+Sv39 + timer + PLIC + secondary-hart bring-up; 22,300 ticks,
+zero faults** (see "Boot check" below). Per-hart stacks from
+M2; scheduling stays single-hart until M3. M3 status: **prompt
++ `help` + hello exit, zero faults** (sandbox; on-box: 10,900
+ticks, zero faults, `-smp 4`). M4 status: **supervising 4
+services, shell answers, disk self-test OK, zero faults**
+(sandbox; on-box with disk still owed). M5 status: **same M4
+state, 125/125 tests, clippy-clean, zero faults** (sandbox;
+the `-smp 4` spread + cross-hart IPC proof is owed on-box —
+the emulator's HSM does not start secondaries).
+
+## Known open items
+
+- **M5 secondary-hart timer/IPI issue (unresolved on real QEMU):** under `-smp 4` on Joel's QEMU the display goes black and sh/hello/compositor never run — secondary harts appear never to take a timer or IPI trap, so their schedulers never run. A diag kernel (not in this repo) prints per-hart `sip`/`sie`/`sstatus`/`stvec`/`stimecmp`/`time`/`deadline` to pin down whether it is `stvec` or `stimecmp`; that on-box boot is still owed.
+- **On-box checks owed:** M6 manifest boot + `initctl status`/`stop` on real QEMU with disk, `-smp 4`. All M1–M6 gates pass in the sandbox only; the emulator's HSM never starts secondaries.
+
+## Layout
+
+```
+rustv-fresh/
+  Cargo.toml            workspace (single member: kernel)
+  .cargo/config.toml    riscv64 target rustflags (linker script, panic=abort)
+  kernel/
+    Cargo.toml          rustv-fresh-kernel (lib + bin)
+    linker.ld           .text at 0x80200000, per-hart stacks (8 x 16 KiB), 16 MiB heap
+    src/
+      lib.rs            kernel_main, secondary_main, print!/println!, park, linker-script tests
+      main.rs           _start (BSS clear, double-boot guard, hart election, calls kernel_main)
+      uart.rs           16550 UART0 driver (init table, THR writes, RX drain, unit tests)
+      heap.rs           free-list allocator over the 16 MiB reservation (global allocator)
+      vm.rs             Sv39 identity map (1 GiB RAM + 2 MiB MMIO leaves, satp)
+      sbi.rs            SBI TIME + HSM ecalls (TIME 0x54494D45, HSM 0x48534D)
+      smp.rs            per-hart stacks, HARTS_UP mask, bring_up via SBI HSM
+      timer.rs          10 ms tick (10 MHz timebase), drift-free re-arm, tick print
+      plic.rs           PLIC init/claim/complete, UART IRQ 10, external handler
+      trap.rs           trap entry asm + 288-byte frame + handler (SIE off throughout)
+  run-qemu.sh           build + boot (QEMU on Joel's box, rv64-emu in the sandbox)
+  PLAN.md               milestone roadmap M1–M6
+```
+
+## Build
+
+```sh
+cargo build --target riscv64gc-unknown-none-elf
+# ELF: target/riscv64gc-unknown-none-elf/debug/rustv-fresh-kernel
+# Entry: 0x80200000 (verified with llvm-readobj)
+```
+
+## Run
+
+On Joel's box (QEMU installed):
+
+```sh
+qemu-system-riscv64 -machine virt -smp 4 -m 512M -display gtk -serial stdio -bios default -kernel target/riscv64gc-unknown-none-elf/debug/rustv-fresh-kernel
+```
+
+Exit QEMU with Ctrl-A, release, then X. Or just run `./run-qemu.sh`
+(it picks QEMU when present).
+
+In this sandbox (no QEMU) `run-qemu.sh` falls back to the
+rv64-emu CLI in `--kernel` mode (OpenSBI-style S-mode handoff +
+DTB, UART to stdout):
+
+```sh
+~/workspace/rv64-emu/target/debug/rv64-emu --kernel target/riscv64gc-unknown-none-elf/debug/rustv-fresh-kernel --smp 4 --max-instructions 50000000
+```
+
+## Boot check (M2, observed in the sandbox, rv64-emu CLI)
+
+```
+RustV kernel: booting
+riscv: hart 0, dtb at 0x87f00000
+rustv: riscv64 hello — serial console live
+heap: self-test ok (16 MiB, 16777216 bytes free)
+riscv: satp live (Sv39, root 0x80209)
+smp: 1 harts up
+riscv: plic irq 10 (uart0) enabled
+riscv: timer sbi-time (timebase 10000000 Hz)
+riscv: interrupts on; timer live
+riscv: hart 0 uptime 100 ticks (1000 ms)
+riscv: hart 0 uptime 200 ticks (2000 ms)
+... (every 100 ticks, zero faults) ...
+riscv: hart 0 uptime 22300 ticks (223000 ms)
+```
+
+22,300 ticks in one run (emulator step budget exhausted at
+10M instructions — the kernel parks in `wfi` between ticks, so
+the instruction count stays small while time advances). The
+trap entry/exit + re-arm path ran 22,300 times with no fault.
+**On-box check owed:** the emulator's HSM does not start
+secondaries (`smp: 1 harts up` in the sandbox), so the `-smp 4`
+hello lines + `smp: 4 harts up` need Joel's real QEMU. (The
+em-dash in the hello line shows as `���` in the sandbox
+capture — a terminal-encoding artifact; it printed correctly
+on Joel's QEMU in M1.)
+
+## Gate (every milestone, full gate, not just changed code)
+
+```sh
+cargo test --lib            # host unit tests (30 in M2)
+cargo build --target riscv64gc-unknown-none-elf
+./run-qemu.sh               # boot to the milestone's target state
+```
+
+`cargo test` (bare) does not work for the binary target: the bin
+is `#![no_main]` and its `_start` is RISC-V asm, so the host test
+build cannot link it. The gate is `cargo test --lib` — all
+testable code lives in the library, by design.
+
+## Design rules (from the 14 diag rounds — see PLAN.md)
+
+1. Interrupts stay DISABLED through the entire yield/switch/unwind
+   path. SIE only at the final `sret` into userspace, or when the
+   kernel explicitly idles waiting for an interrupt.
+2. No re-entrant trap-frame overwrite: one trap frame per trap on
+   the kernel stack (M3), never a flat per-task frame a nested trap
+   can overwrite.
+3. Context switch is minimal, explicit, and asserted (M3).
+4. No diagnostic check macros in the hot path. Clean code first.
+5. Hart bring-up in M2, per-hart scheduling from M3. (Joel's
+   rescope, 2026-12-08.)
+6. Every milestone runs the full gate.
+
+## Notes
+
+- UART: 16550 at `0x10000000`, divisor 2 for 115200 baud at the
+  QEMU `virt` 3.6864 MHz clock. The driver programs the divisor
+  explicitly (the old tree relied on OpenSBI's setup); the
+  divisor math is unit-tested.
+- The double-boot guard from the old tree's round 11 is kept:
+  `_start` does an `amoswap` test-and-set on `BOOT_STARTED` (in
+  `.data`, never `.bss`) and parks any second entry in `wfi`.
+- **Cargo does not track `linker.ld`**: editing the linker script
+  does not trigger a rebuild. After changing it, `touch
+  kernel/src/main.rs` (or `cargo clean -p rustv-fresh-kernel`)
+  before rebuilding. M1 already bit us on this once.
+- Linux material stays OUT of RustV entirely (no rustix/nix,
+  signalfd/epoll, /proc, DRM ioctls, evdev, musl binaries, or
+  Linux boot commands). The init/syscall/IPC design follows
+  `~/workspace/rustv/rustv-init/DESIGN.md` (R1–R4) from M3 on.

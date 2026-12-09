@@ -1,0 +1,41 @@
+# RustV services manifest (M6, R1).
+#
+# The services PID 1 starts, in order. `manifest-gen` compiles
+# this file into a postcard blob the kernel embeds; init reads
+# the blob at boot and starts what's in it. A service's
+# `restart` is `never`, `on-failure` (default), or `always`.
+# `after` names services that must be running (and have sent
+# their `ready` message) before this one starts — the seat
+# goes first and grants the devices, so the display services
+# wait for it. `capabilities` are spawn caps by name
+# (`init-control`, `gpu-grant`, `input-grant`, …); device caps
+# (`gpu`, `input`) are NOT spawn caps and are rejected here —
+# the seat grants those as derived handles.
+
+[[services]]
+name = "seat"
+exec = "seat"
+restart = "always"
+
+[[services]]
+name = "compositor"
+exec = "compositor"
+restart = "always"
+after = ["seat"]
+
+[[services]]
+name = "terminal"
+exec = "terminal"
+restart = "always"
+after = ["seat"]
+
+[[services]]
+name = "sh"
+exec = "sh"
+restart = "always"
+after = ["seat"]
+
+[[services]]
+name = "hello"
+exec = "hello"
+restart = "on-failure"

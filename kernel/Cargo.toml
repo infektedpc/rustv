@@ -1,0 +1,21 @@
+[package]
+name = "rustv-fresh-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "RustV — a fresh, pure Rust RISC-V 64 kernel (single workspace, no_std)"
+license = "MIT OR Apache-2.0"
+
+# The kernel is a library (all logic, unit-testable on the host) plus
+# a tiny binary that only holds `_start` and calls into the library.
+# `_start` must live in the binary crate so the linker definitely
+# pulls the object that defines it in.
+[lib]
+name = "rustv_fresh_kernel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustv-fresh-kernel"
+path = "src/main.rs"
+
+[dependencies]
+# M1: core only. No external crates.

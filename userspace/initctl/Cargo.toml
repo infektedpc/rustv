@@ -1,0 +1,22 @@
+[package]
+name = "rustv-initctl"
+version = "0.1.0"
+edition = "2021"
+description = "RustV M6 initctl client: talks the structured IPC protocol to PID 1 (start/stop/restart/status/session-switch). Born with the InitControl capability; its first mailbox message is its command text, sent by init."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustv_initctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "initctl"
+path = "src/bin/initctl.rs"
+test = false
+
+[dependencies]
+rustv-rt = { path = "../rt" }
+rustv-proto = { path = "../proto" }
+postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] }
+serde = { version = "=1.0.228", default-features = false, features = ["derive", "alloc"] }
+

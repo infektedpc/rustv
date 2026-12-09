@@ -1,0 +1,24 @@
+[package]
+name = "rustv-init"
+version = "0.1.0"
+edition = "2021"
+description = "RustV M6 PID 1: manifest-driven service supervisor (TOML -> postcard blob), named-mailbox initctl protocol, seat handoff. Never panics; a malformed manifest falls back to the built-in service list."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustv_init"
+path = "src/lib.rs"
+
+# The freestanding binary: its own `_start`, no test harness (it has
+# no OS to run tests under — `cargo test` runs the library tests).
+[[bin]]
+name = "init"
+path = "src/bin/init.rs"
+test = false
+
+[dependencies]
+rustv-rt = { path = "../rt" }
+rustv-proto = { path = "../proto" }
+postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] }
+serde = { version = "=1.0.228", default-features = false, features = ["derive", "alloc"] }
+

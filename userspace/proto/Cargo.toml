@@ -1,0 +1,15 @@
+[package]
+name = "rustv-proto"
+version = "0.1.0"
+edition = "2021"
+description = "RustV M6 userspace protocol: init manifests (TOML -> postcard blob), the initctl IPC messages, the stamped MailboxMsg envelope, and the shared syscall numbers."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustv_proto"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "=1.0.228", default-features = false, features = ["derive", "alloc"] }
+postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] }
+

@@ -1,0 +1,19 @@
+# Build configuration for the fresh RustV workspace.
+#
+# NOTE: no `[build] target` is set here on purpose. `cargo test`
+# must run on the host (x86_64) so the unit tests execute; the
+# riscv64 target is selected explicitly (`cargo build --target
+# riscv64gc-unknown-none-elf`, see README.md and run-qemu.sh).
+# The rustflags below only apply when that target is selected.
+#
+# The per-crate linker scripts live in each crate's own
+# `build.rs` (`cargo:rustc-link-arg`), NOT here: the kernel and
+# every userspace program link at a different base address, and
+# a single `-T` here would force the kernel's script onto all
+# of them. `panic=abort` stays here because every bare-metal
+# crate in the workspace wants it.
+[target.riscv64gc-unknown-none-elf]
+rustflags = [
+    # No unwinding personality in a bare-metal crate; abort on panic.
+    "-C", "panic=abort",
+]

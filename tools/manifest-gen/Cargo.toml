@@ -1,0 +1,22 @@
+[package]
+name = "manifest-gen"
+version = "0.1.0"
+edition = "2021"
+description = "RustV M6 manifest compiler (host tool): reads services.toml, validates it, and writes the postcard blob the kernel embeds for PID 1."
+license = "MIT OR Apache-2.0"
+
+# Its own workspace: this tool uses std + files and cannot
+# build for the riscv64 bare-metal target, so it must not be
+# a member of the parent workspace (which builds everything
+# for that target).
+[workspace]
+
+[[bin]]
+name = "manifest-gen"
+path = "src/main.rs"
+
+[dependencies]
+rustv-proto = { path = "../../userspace/proto" }
+basic-toml = "=0.1.10"
+postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] }
+serde = { version = "=1.0.228", default-features = false, features = ["derive", "alloc"] }
