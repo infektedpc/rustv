@@ -42,15 +42,15 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ptr::addr_of;
 
-use crate::heap::SpinLock;
-use crate::virtio::{
-    legacy_used_offset, memory_barrier, negotiate, status as dev_status, Mmio, VirtioError,
-    VirtioMmio, VirtqDesc, UsedElem, DESC_F_WRITE, FEAT_VERSION_1, VIRTIO_DEV_INPUT,
+use rustv_hal::heap::SpinLock;
+use rustv_hal::mmio::{leak_zeroed, read_volatile_u16};
+use rustv_hal::virtio::{
+    legacy_used_offset, memory_barrier, negotiate, status as dev_status, Mmio, UsedElem,
+    VirtioError, VirtioMmio, VirtqDesc, DESC_F_WRITE, FEAT_VERSION_1, VIRTIO_DEV_INPUT,
 };
 
 /// Input event kinds (the `kind` field of [`InputEvent`]).
@@ -267,18 +267,10 @@ impl<M: Mmio> VirtioInputDevice<M> {
         // each queue block on the 16 KiB kernel stack first and
         // overflow it into the page tables. All-zero is valid
         // for the queue blocks and the event/status buffers.
-        // SAFETY: all four types are plain integers and arrays
-        // only, and `new_zeroed` zeroes the whole allocation.
-        let eventq = Box::leak(unsafe { Box::<EventQueueMemory>::new_zeroed().assume_init() });
-        let statusq = Box::leak(unsafe { Box::<StatusQueueMemory>::new_zeroed().assume_init() });
-        let event_bufs = Box::leak(unsafe {
-            Box::<[[u8; EVENT_LEN]; EVENT_QUEUE_SIZE as usize]>::new_zeroed()
-                .assume_init()
-        });
-        let status_bufs = Box::leak(unsafe {
-            Box::<[[u8; EVENT_LEN]; STATUS_QUEUE_SIZE as usize]>::new_zeroed()
-                .assume_init()
-        });
+        let eventq = leak_zeroed::<EventQueueMemory>();
+        let statusq = leak_zeroed::<StatusQueueMemory>();
+        let event_bufs = leak_zeroed::<[[u8; EVENT_LEN]; EVENT_QUEUE_SIZE as usize]>();
+        let status_bufs = leak_zeroed::<[[u8; EVENT_LEN]; STATUS_QUEUE_SIZE as usize]>();
         let desc_pa = eventq as *const EventQueueMemory as u64;
         if legacy {
             transport.setup_queue_legacy(0, EVENT_QUEUE_SIZE, desc_pa);
@@ -443,9 +435,7 @@ impl<M: Mmio> VirtioInputDevice<M> {
     pub fn drain_into(&mut self, out: &mut Vec<InputEvent>) -> usize {
         let mut n = 0;
         loop {
-            let used_idx = unsafe {
-                core::ptr::read_volatile(addr_of!(self.eventq.used.idx))
-            };
+            let used_idx = read_volatile_u16(addr_of!(self.eventq.used.idx) as usize);
             if used_idx == self.event_used_idx || n >= MAX_DRAIN {
                 break;
             }
@@ -478,9 +468,7 @@ impl<M: Mmio> VirtioInputDevice<M> {
         }
         // Drain the status queue the same way (repost only).
         loop {
-            let used_idx = unsafe {
-                core::ptr::read_volatile(addr_of!(self.statusq.used.idx))
-            };
+            let used_idx = read_volatile_u16(addr_of!(self.statusq.used.idx) as usize);
             if used_idx == self.status_used_idx {
                 break;
             }
@@ -568,8 +556,11 @@ pub fn poll(pid: u32) -> Option<InputEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::virtio::reg;
     use alloc::vec::Vec;
+    use rustv_hal::mmio::{
+        read_volatile_u16, read_volatile_u64, write_volatile_u16, write_volatile_u32,
+    };
+    use rustv_hal::virtio::reg;
 
     /// A simulated virtio-input device behind the `Mmio` trait:
     /// a register file plus a queue processor, which handles
@@ -658,20 +649,16 @@ mod tests {
         fn complete_event(&mut self, buf_idx: u16, ev_type: u16, code: u16, value: i32) {
             let (desc_addr, _avail, used_addr) = self.queue_base(0);
             let at = desc_addr + (buf_idx as u64) * 16;
-            let buf_addr = unsafe { core::ptr::read_volatile(at as *const u64) };
-            unsafe {
-                core::ptr::write_volatile(buf_addr as *mut u16, ev_type);
-                core::ptr::write_volatile((buf_addr + 2) as *mut u16, code);
-                core::ptr::write_volatile((buf_addr + 4) as *mut u32, value as u32);
-            }
-            let used_idx = unsafe { core::ptr::read_volatile((used_addr + 2) as *const u16) };
+            let buf_addr = read_volatile_u64(at as usize);
+            write_volatile_u16(buf_addr as usize, ev_type);
+            write_volatile_u16((buf_addr + 2) as usize, code);
+            write_volatile_u32((buf_addr + 4) as usize, value as u32);
+            let used_idx = read_volatile_u16((used_addr + 2) as usize);
             let slot = (used_idx as usize) % (EVENT_QUEUE_SIZE as usize);
             let elem_at = used_addr + 4 + (slot * 8) as u64;
-            unsafe {
-                core::ptr::write_volatile(elem_at as *mut u32, buf_idx as u32);
-                core::ptr::write_volatile((elem_at + 4) as *mut u32, EVENT_LEN as u32);
-                core::ptr::write_volatile((used_addr + 2) as *mut u16, used_idx + 1);
-            }
+            write_volatile_u32(elem_at as usize, buf_idx as u32);
+            write_volatile_u32((elem_at + 4) as usize, EVENT_LEN as u32);
+            write_volatile_u16((used_addr + 2) as usize, used_idx + 1);
         }
 
         fn config_payload(&self) -> (&[u8], usize) {
@@ -703,7 +690,7 @@ mod tests {
     impl Mmio for SimVirtioInput {
         fn read_u32(&mut self, offset: u32) -> u32 {
             match offset {
-                reg::MAGIC => crate::virtio::VIRTIO_MMIO_MAGIC,
+                reg::MAGIC => rustv_hal::virtio::VIRTIO_MMIO_MAGIC,
                 reg::VERSION => {
                     if self.legacy {
                         1

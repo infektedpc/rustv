@@ -46,7 +46,7 @@ use alloc::vec::Vec;
 
 use crate::elf::{self, ElfError, Segment, PF_R, PF_W, PF_X};
 use crate::tasks::{self, Task};
-use crate::vm::{self, PTE_A, PTE_D, PTE_R, PTE_W, PTE_X};
+use rustv_hal::vm::{self, PTE_A, PTE_D, PTE_R, PTE_W, PTE_X};
 use crate::{println, syscall};
 
 /// Embedded userspace ELFs (written by `build.rs`; empty when
@@ -376,37 +376,31 @@ pub fn install(v: &ValidatedLoad, elf_bytes: &[u8]) -> Result<LoadedProgram, Loa
         vm::map_user_page(page as usize, copy_flags).map_err(LoadError::MapFailed)?;
         page += 0x1000;
     }
-    // Copy the file bytes and zero the BSS tails.
-    // SAFETY: every destination page was just mapped R/W in the
-    // live (shared) root, the source ranges were validated by
-    // the ELF parser, and SUM is set.
+    // Copy the file bytes and zero the BSS tails. Every
+    // destination page was just mapped R/W in the live (shared)
+    // root, the source ranges were validated by the ELF parser
+    // (`elf::parse` checks `offset + file_size <= elf.len()`),
+    // and SUM is set (see `rustv_hal::user`).
     for s in &v.segments {
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                elf_bytes.as_ptr().add(s.offset as usize),
-                s.vaddr as *mut u8,
-                s.file_size as usize,
+        let off = s.offset as usize;
+        let file_len = s.file_size as usize;
+        rustv_hal::user::copy_to_user(s.vaddr as usize, &elf_bytes[off..off + file_len]);
+        if s.mem_size > s.file_size {
+            rustv_hal::user::write_bytes_to_user(
+                (s.vaddr + s.file_size) as usize,
+                0,
+                (s.mem_size - s.file_size) as usize,
             );
-            if s.mem_size > s.file_size {
-                core::ptr::write_bytes(
-                    (s.vaddr + s.file_size) as *mut u8,
-                    0,
-                    (s.mem_size - s.file_size) as usize,
-                );
-            }
         }
     }
     // Write StartInfo (heap base + size) on the initial user
     // stack: the user `_start` reads it from `[sp]`.
+    // Little-endian, byte-identical to the old `u64` copy.
     let user_rsp = layout.stack_top - 16;
-    let start_info = [layout.heap_base, layout.heap_size];
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            start_info.as_ptr(),
-            user_rsp as *mut u64,
-            start_info.len(),
-        );
-    }
+    let mut start_info = [0u8; 16];
+    start_info[..8].copy_from_slice(&layout.heap_base.to_le_bytes());
+    start_info[8..].copy_from_slice(&layout.heap_size.to_le_bytes());
+    rustv_hal::user::copy_to_user(user_rsp as usize, &start_info);
     // Protect phase: re-flag each segment page with the union
     // of its segments' permissions. The stack and heap stay R/W.
     for s in &v.segments {
@@ -677,21 +671,6 @@ fn to_errno(e: LoadError) -> i64 {
     }
 }
 
-/// Address of the user-entry stub (riscv64 only; 0 on the host,
-/// where the stub does not exist and is never called).
-#[cfg(target_arch = "riscv64")]
-fn stub_addr() -> usize {
-    extern "C" {
-        fn user_entry_stub();
-    }
-    user_entry_stub as *const () as usize
-}
-
-#[cfg(not(target_arch = "riscv64"))]
-fn stub_addr() -> usize {
-    0
-}
-
 /// Spawn-table capability defaults (M6, R3): the authority
 /// each program is born with, before the seat grants anything.
 /// The seat-manager is the only program born with device
@@ -810,7 +789,7 @@ pub fn spawn_loaded_caps(
         prog.name,
         loaded.entry,
         loaded.user_rsp,
-        stub_addr(),
+        rustv_hal::trap::user_entry_stub_addr(),
         loaded.regions.clone(),
     );
     // Handles attach BEFORE the task is live: nothing can
@@ -925,10 +904,10 @@ mod tests {
         assert!(!lookup("init").unwrap().compact);
         // Both slots sit inside the extended carve-out, above
         // the kernel image and below the old-tree slots.
-        assert!(crate::vm::is_user_va(0x8260_0000));
-        assert!(crate::vm::is_user_va(0x82a0_0000));
-        assert!(crate::vm::is_user_va(0x82a1_bfff));
-        assert!(!crate::vm::is_user_va(0x81ff_f000));
+        assert!(rustv_hal::vm::is_user_va(0x8260_0000));
+        assert!(rustv_hal::vm::is_user_va(0x82a0_0000));
+        assert!(rustv_hal::vm::is_user_va(0x82a1_bfff));
+        assert!(!rustv_hal::vm::is_user_va(0x81ff_f000));
         assert_ne!(lookup("seat").unwrap().code_base, 0x8800_0000);
         assert_ne!(lookup("initctl").unwrap().code_base, 0x8900_0000);
     }

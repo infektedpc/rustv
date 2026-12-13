@@ -17,5 +17,16 @@ path = "src/lib.rs"
 name = "rustv-fresh-kernel"
 path = "src/main.rs"
 
+[features]
+# M5 diag build: per-hart CSR dumps (`diag.rs`) to pin down
+# the secondary-hart timer/IPI issue on real QEMU. Off by
+# default — a normal build compiles to exactly the M6 code,
+# with no diag in the hot path (design rule 4). Temporary:
+# remove before any milestone is called done.
+diag-m5 = []
+
 [dependencies]
 # M1: core only. No external crates.
+# HAL split (2026-12-09): all unsafe kernel code lives in
+# rustv-hal behind safe APIs (see HAL-DESIGN.md).
+rustv-hal = { path = "../hal" }

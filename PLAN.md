@@ -736,3 +736,36 @@ not re-litigate them; design them out.
 - On-box checks by Joel are the verdict on boot/visual work;
   sandbox emulator checks are reported as such, never as
   on-box proof.
+
+## Addendum (2026-12-12, RustV worker) — HAL merge, not a milestone
+
+The milestone history above is Joel's and is unchanged. This
+addendum records a merge, so the next reader is not confused by
+two lines of development:
+
+- The HAL split (all kernel unsafe moved into the `rustv-hal`
+  crate, kernel crate at zero unsafe enforced by
+  `deny(unsafe_code)`) and the feature-gated M5 diag kernel
+  were developed locally against M6, then merged with upstream
+  M7–M8 (`6974819`) on branch `hal-m7m8`. Local only, unpushed,
+  per the Process rules above. Census: 107 unsafe sites, all in
+  `hal/`, each justified in `HAL-SAFETY.md`; design in
+  `HAL-DESIGN.md`.
+- Merged gate: `scripts/gate-diag.sh` 8/8, tests 230/230 plain
+  and with `--features diag-m5` (kernel 148, HAL 58, init 6,
+  initctl 2, net 4, proto 7, rt 4, seat 1), clippy clean host +
+  target, plain + diag builds clean.
+- Sandbox boot of the merged kernel (rv64-emu, `-smp 4`,
+  128 MiB — the size that killed pre-ramfix M7): RAM/fit-check
+  lines good, seat + net ready, ticks to 400, zero FAULTs;
+  diag boot shows hart 0's lines only (the emulator's HSM never
+  starts secondaries). Sandbox proof only, as always.
+- Still owed on Joel's box, unchanged by the merge: the M5
+  diag boot on real QEMU `-smp 4`; display frames in QEMU's
+  GTK window; DHCP lease + ping 10.0.2.2. DNS and DHCP lease
+  renewal remain the next networking steps, after the on-box
+  proof.
+- Decision pending (Erin/Joel): whether and when `hal-m7m8`
+  merges back to `main` and pushes. The diag instrumentation
+  stays feature-off in normal builds; per Process, a push
+  wants a clean tree and Joel's approval.

@@ -45,7 +45,7 @@ use crate::partition::{find_rustfs, Partition, PartitionError};
 use crate::rustfs::{
     FileType, Filesystem, FsError, Inode, BLOCK_SIZE, DIRECT_BLOCKS, MAX_FILE_SIZE, MAX_NAME_LEN,
 };
-use crate::virtio::PhysMmio;
+use rustv_hal::virtio::PhysMmio;
 
 /// Open flags (the Linux values, which the userspace libc
 /// passes through unchanged).
@@ -128,7 +128,7 @@ pub struct DiskFs {
 /// The mounted filesystem, if any. `None` until [`mount`]
 /// succeeds; a failed mount leaves it `None` and the boot
 /// continues without a disk.
-static DISK_FS: crate::heap::SpinLock<Option<DiskFs>> = crate::heap::SpinLock::new(None);
+static DISK_FS: rustv_hal::heap::SpinLock<Option<DiskFs>> = rustv_hal::heap::SpinLock::new(None);
 
 /// True when a filesystem is mounted.
 pub fn is_mounted() -> bool {

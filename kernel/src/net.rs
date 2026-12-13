@@ -1,20 +1,31 @@
-//! The virtio-net driver (M4): bring-up only.
+//! The virtio-net driver: bring-up (M4) plus the packet
+//! TX/RX API (M8).
 //!
 //! The device is QEMU's `virtio-net-device` on the `virt`
 //! machine, found by probing the virtio-mmio slots for device ID
-//! 1. M4 genuinely brings the device up — probe, the status
-//!    dance, feature negotiation, both queues, RX buffers posted,
-//!    `DRIVER_OK` — and reports the MAC on the boot line. There is
-//!    no packet TX/RX API and no network stack in M4: that is later
-//!    work, and this module says so rather than faking one.
+//! 1. Bring-up is probe, the status dance, feature negotiation,
+//! both queues, RX buffers posted, `DRIVER_OK`, and the MAC on
+//! the boot line. Above the driver sits the M8 stack:
+//! `stack.rs` (Ethernet/ARP/DHCP/ICMP codecs and state
+//! machines) and `netstack.rs` (device + stack behind one
+//! lock, polled from the timer tick on hart 0); the userspace
+//! `net` service answers `ping <ip>` / `status` over syscalls
+//! 1021–1023. This module is only the device half.
 //!
 //! The protocol is the virtio 1.x network device (spec §5.1):
 //! queue 0 receives, queue 1 transmits. A received frame is a
 //! 10-byte virtio-net header followed by the Ethernet frame; a
-//! transmitted frame is the same. RX buffers are 2048 bytes
-//! (a 1514-byte max frame plus the 10-byte header, with room to
-//! spare). 8 RX buffers are posted at init; the TX queue is
-//! programmed with no buffers (nothing transmits in M4).
+//! transmitted frame is the same. Buffers are 2048 bytes (a
+//! 1514-byte max frame plus the 10-byte header, with room to
+//! spare). 8 RX buffers are posted at init and re-posted
+//! immediately on completion, so the RX ring stays full;
+//! `poll_rx` copies one completed frame out (header stripped)
+//! or returns `None`. TX uses 4 round-robin buffers and never
+//! spins waiting for the device: `transmit` posts and kicks,
+//! or drops the frame (too large, or all four buffers still in
+//! flight) and returns `false` — a drop is never an error the
+//! caller must handle, because DHCP retries and a ping's ARP
+//! wait times out cleanly.
 //!
 //! Feature negotiation: the MAC bit (5) is the only feature the
 //! driver wants — the MAC address then lives at config offset 0
@@ -32,12 +43,12 @@ pub use tests::SimVirtioNet as SimNetForTest;
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use core::ptr::addr_of;
 
-use crate::virtio::{
-    legacy_used_offset, negotiate, status as dev_status, Mmio, VirtioError, VirtioMmio,
-    VirtqDesc, UsedElem, DESC_F_WRITE, FEAT_VERSION_1, VIRTIO_DEV_NET,
+use rustv_hal::mmio::leak_zeroed;
+use rustv_hal::virtio::{
+    legacy_used_offset, negotiate, status as dev_status, Mmio, UsedElem, VirtioError, VirtioMmio,
+    VirtqDesc, DESC_F_WRITE, FEAT_VERSION_1, VIRTIO_DEV_NET,
 };
 
 /// Virtio-net feature bits (spec §5.1.3). Only `MAC` is
@@ -188,17 +199,10 @@ impl<M: Mmio> VirtioNetDevice<M> {
         // would build each ~8 KiB block on the 16 KiB kernel
         // stack first, and the 16 KiB RX buffer array likewise.
         // All-zero is a valid queue block and a valid buffer set.
-        // SAFETY: `NetQueueMemory` and the RX buffers are plain
-        // integers and arrays only, and `new_zeroed` zeroes the
-        // whole allocation.
-        let rxq = Box::leak(unsafe { Box::<NetQueueMemory>::new_zeroed().assume_init() });
-        let txq = Box::leak(unsafe { Box::<NetQueueMemory>::new_zeroed().assume_init() });
-        let rx_bufs = Box::leak(unsafe {
-            Box::<[[u8; RX_BUF_LEN]; RX_BUF_COUNT]>::new_zeroed().assume_init()
-        });
-        let tx_bufs = Box::leak(unsafe {
-            Box::<[[u8; TX_BUF_LEN]; TX_BUF_COUNT]>::new_zeroed().assume_init()
-        });
+        let rxq = leak_zeroed::<NetQueueMemory>();
+        let txq = leak_zeroed::<NetQueueMemory>();
+        let rx_bufs = leak_zeroed::<[[u8; RX_BUF_LEN]; RX_BUF_COUNT]>();
+        let tx_bufs = leak_zeroed::<[[u8; TX_BUF_LEN]; TX_BUF_COUNT]>();
         if legacy {
             transport.setup_queue_legacy(0, QUEUE_SIZE, rxq as *const NetQueueMemory as u64);
             transport.setup_queue_legacy(1, QUEUE_SIZE, txq as *const NetQueueMemory as u64);
@@ -316,7 +320,7 @@ impl<M: Mmio> VirtioNetDevice<M> {
         self.txq.avail.idx = self.tx_avail_idx;
         self.tx_inflight[i] = true;
         self.tx_next = (i + 1) % TX_BUF_COUNT;
-        crate::virtio::memory_barrier();
+        rustv_hal::virtio::memory_barrier();
         self.transport.notify(1);
         true
     }
@@ -388,7 +392,7 @@ impl<M: Mmio> VirtioNetDevice<M> {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
-    use crate::virtio::reg;
+    use rustv_hal::virtio::reg;
 
     /// The MAC's second dword, at config + 4.
     const CONFIG_HI: u32 = reg::CONFIG + 4;
@@ -454,50 +458,48 @@ mod tests {
         used: u64,
     }
 
-    /// Read guest queue memory (host addresses in tests).
-    unsafe fn sim_read_u16(addr: u64) -> u16 {
-        // SAFETY: the address is a queue address the driver
-        // programmed from its own leaked queue block.
-        unsafe { core::ptr::read(addr as *const u16) }
+    /// Read/write guest queue memory (host addresses in tests).
+    ///
+    /// The addresses are queue addresses the driver programmed
+    /// from its own leaked queue block; the raw accesses live
+    /// in `rustv_hal::mmio` (the kernel crate holds no unsafe,
+    /// tests included). Volatile, as device memory should be —
+    /// on the host these are plain loads/stores to the queue
+    /// block, the way the device would touch it.
+    fn sim_read_u16(addr: u64) -> u16 {
+        rustv_hal::mmio::read_volatile_u16(addr as usize)
     }
 
-    unsafe fn sim_write_u16(addr: u64, v: u16) {
-        // SAFETY: as in `sim_read_u16`.
-        unsafe { core::ptr::write(addr as *mut u16, v) }
+    fn sim_write_u16(addr: u64, v: u16) {
+        rustv_hal::mmio::write_volatile_u16(addr as usize, v);
     }
 
-    unsafe fn sim_read_u32(addr: u64) -> u32 {
-        // SAFETY: as in `sim_read_u16`.
-        unsafe { core::ptr::read(addr as *const u32) }
+    fn sim_read_u32(addr: u64) -> u32 {
+        rustv_hal::mmio::read_volatile_u32(addr as usize)
     }
 
-    unsafe fn sim_write_u32(addr: u64, v: u32) {
-        // SAFETY: as in `sim_read_u16`.
-        unsafe { core::ptr::write(addr as *mut u32, v) }
+    fn sim_write_u32(addr: u64, v: u32) {
+        rustv_hal::mmio::write_volatile_u32(addr as usize, v);
     }
 
-    unsafe fn sim_read_u64(addr: u64) -> u64 {
-        // SAFETY: as in `sim_read_u16`.
-        unsafe { core::ptr::read(addr as *const u64) }
+    fn sim_read_u64(addr: u64) -> u64 {
+        rustv_hal::mmio::read_volatile_u64(addr as usize)
     }
 
-    unsafe fn sim_read_bytes(addr: u64, len: usize) -> Vec<u8> {
-        // SAFETY: as in `sim_read_u16`; the caller bounds `len`
-        // by the descriptor's length.
-        let mut v = Vec::with_capacity(len);
-        unsafe {
-            core::ptr::copy_nonoverlapping(addr as *const u8, v.as_mut_ptr(), len);
-            v.set_len(len);
-        }
+    fn sim_read_bytes(addr: u64, len: usize) -> Vec<u8> {
+        // The caller bounds `len` by the descriptor's length.
+        let mut v = alloc::vec![0u8; len];
+        rustv_hal::mmio::copy_nonoverlapping(addr as usize, v.as_mut_ptr() as usize, len);
         v
     }
 
-    unsafe fn sim_write_bytes(addr: u64, data: &[u8]) {
-        // SAFETY: as in `sim_read_u16`; the caller bounds the
-        // write by the descriptor's length.
-        unsafe {
-            core::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len());
-        }
+    fn sim_write_bytes(addr: u64, data: &[u8]) {
+        // The caller bounds the write by the descriptor's length.
+        rustv_hal::mmio::copy_nonoverlapping(
+            data.as_ptr() as usize,
+            addr as usize,
+            data.len(),
+        );
     }
 
     impl SimVirtioNet {
@@ -566,32 +568,28 @@ mod tests {
             if q.desc == 0 {
                 return;
             }
-            // SAFETY: the addresses are the driver's own queue
-            // block (see `sim_read_u16`).
-            unsafe {
-                let avail_idx = sim_read_u16(q.avail + 2);
-                while self.tx_avail_seen != avail_idx {
-                    let slot = (self.tx_avail_seen % QUEUE_SIZE) as u64;
-                    let desc_id = sim_read_u16(q.avail + 4 + 2 * slot);
-                    let d = q.desc + (desc_id as u64) * 16;
-                    let buf = sim_read_u64(d);
-                    let len = sim_read_u32(d + 8) as usize;
-                    let bytes = sim_read_bytes(buf, len);
-                    let frame = if len >= NET_HDR_LEN {
-                        bytes[NET_HDR_LEN..].to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    self.tx_frames.push(frame);
-                    let used_idx = sim_read_u16(q.used + 2);
-                    let uslot = (used_idx % QUEUE_SIZE) as u64;
-                    sim_write_u32(q.used + 4 + 8 * uslot, desc_id as u32);
-                    sim_write_u32(q.used + 4 + 8 * uslot + 4, len as u32);
-                    sim_write_u16(q.used + 2, used_idx.wrapping_add(1));
-                    self.tx_avail_seen = self.tx_avail_seen.wrapping_add(1);
-                }
-                self.interrupt_status |= 1;
+            let avail_idx = sim_read_u16(q.avail + 2);
+            while self.tx_avail_seen != avail_idx {
+                let slot = (self.tx_avail_seen % QUEUE_SIZE) as u64;
+                let desc_id = sim_read_u16(q.avail + 4 + 2 * slot);
+                let d = q.desc + (desc_id as u64) * 16;
+                let buf = sim_read_u64(d);
+                let len = sim_read_u32(d + 8) as usize;
+                let bytes = sim_read_bytes(buf, len);
+                let frame = if len >= NET_HDR_LEN {
+                    bytes[NET_HDR_LEN..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                self.tx_frames.push(frame);
+                let used_idx = sim_read_u16(q.used + 2);
+                let uslot = (used_idx % QUEUE_SIZE) as u64;
+                sim_write_u32(q.used + 4 + 8 * uslot, desc_id as u32);
+                sim_write_u32(q.used + 4 + 8 * uslot + 4, len as u32);
+                sim_write_u16(q.used + 2, used_idx.wrapping_add(1));
+                self.tx_avail_seen = self.tx_avail_seen.wrapping_add(1);
             }
+            self.interrupt_status |= 1;
         }
 
         /// Inject one Ethernet frame into the next posted RX
@@ -606,33 +604,30 @@ mod tests {
             if q.desc == 0 {
                 return false;
             }
-            // SAFETY: as in `process_tx`.
-            unsafe {
-                let avail_idx = sim_read_u16(q.avail + 2);
-                if self.rx_fill == avail_idx {
-                    return false;
-                }
-                let slot = (self.rx_fill % QUEUE_SIZE) as u64;
-                let desc_id = sim_read_u16(q.avail + 4 + 2 * slot);
-                let d = q.desc + (desc_id as u64) * 16;
-                let buf = sim_read_u64(d);
-                let len = sim_read_u32(d + 8) as usize;
-                if len < NET_HDR_LEN + frame.len() {
-                    return false;
-                }
-                sim_write_bytes(buf, &[0u8; NET_HDR_LEN]);
-                sim_write_bytes(buf + NET_HDR_LEN as u64, frame);
-                let used_idx = sim_read_u16(q.used + 2);
-                let uslot = (used_idx % QUEUE_SIZE) as u64;
-                sim_write_u32(q.used + 4 + 8 * uslot, desc_id as u32);
-                sim_write_u32(
-                    q.used + 4 + 8 * uslot + 4,
-                    (NET_HDR_LEN + frame.len()) as u32,
-                );
-                sim_write_u16(q.used + 2, used_idx.wrapping_add(1));
-                self.rx_fill = self.rx_fill.wrapping_add(1);
-                self.interrupt_status |= 1;
+            let avail_idx = sim_read_u16(q.avail + 2);
+            if self.rx_fill == avail_idx {
+                return false;
             }
+            let slot = (self.rx_fill % QUEUE_SIZE) as u64;
+            let desc_id = sim_read_u16(q.avail + 4 + 2 * slot);
+            let d = q.desc + (desc_id as u64) * 16;
+            let buf = sim_read_u64(d);
+            let len = sim_read_u32(d + 8) as usize;
+            if len < NET_HDR_LEN + frame.len() {
+                return false;
+            }
+            sim_write_bytes(buf, &[0u8; NET_HDR_LEN]);
+            sim_write_bytes(buf + NET_HDR_LEN as u64, frame);
+            let used_idx = sim_read_u16(q.used + 2);
+            let uslot = (used_idx % QUEUE_SIZE) as u64;
+            sim_write_u32(q.used + 4 + 8 * uslot, desc_id as u32);
+            sim_write_u32(
+                q.used + 4 + 8 * uslot + 4,
+                (NET_HDR_LEN + frame.len()) as u32,
+            );
+            sim_write_u16(q.used + 2, used_idx.wrapping_add(1));
+            self.rx_fill = self.rx_fill.wrapping_add(1);
+            self.interrupt_status |= 1;
             true
         }
 
@@ -645,7 +640,7 @@ mod tests {
     impl Mmio for SimVirtioNet {
         fn read_u32(&mut self, offset: u32) -> u32 {
             match offset {
-                reg::MAGIC => crate::virtio::VIRTIO_MMIO_MAGIC,
+                reg::MAGIC => rustv_hal::virtio::VIRTIO_MMIO_MAGIC,
                 reg::VERSION => {
                     if self.legacy {
                         1

@@ -6,7 +6,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::sbi;
+use rustv_hal::sbi;
 
 /// Timer timebase on QEMU `virt` (cycles per second).
 pub const TIMEBASE_HZ: u64 = 10_000_000;
@@ -57,20 +57,25 @@ pub fn ticks() -> u64 {
 static NEXT_DEADLINE: [AtomicU64; crate::tasks::MAX_HARTS] =
     [const { AtomicU64::new(0) }; crate::tasks::MAX_HARTS];
 
-/// Read the `time` CSR. On the host there is no CSR: returns 0,
-/// so host tests can exercise the arithmetic around it.
-#[cfg(target_arch = "riscv64")]
-pub fn read_time() -> u64 {
-    let t: u64;
-    unsafe {
-        core::arch::asm!("csrr {t}, time", t = out(reg) t);
+/// The programmed deadline for `hart`'s next tick (0 when
+/// never armed). Exposed for the M5 diag dump (`diag.rs`):
+/// comparing it with `read_time()` is how an on-box boot
+/// tells "timer programmed but never fired" apart from
+/// "timer never programmed".
+pub fn deadline_on(hart: usize) -> u64 {
+    if hart < crate::tasks::MAX_HARTS {
+        NEXT_DEADLINE[hart].load(Ordering::Relaxed)
+    } else {
+        0
     }
-    t
 }
 
-#[cfg(not(target_arch = "riscv64"))]
+/// Read the `time` CSR. On the host there is no CSR: returns 0,
+/// so host tests can exercise the arithmetic around it.
+/// The asm lives in the HAL (`rustv_hal::csr::read_time`); this
+/// is the kernel's thin re-export of it.
 pub fn read_time() -> u64 {
-    0
+    rustv_hal::csr::read_time()
 }
 
 /// Program the first timer interrupt for `hart`, one tick from
@@ -119,6 +124,20 @@ pub fn on_tick(hart: usize) {
     let tick = TICKS_PER_HART[hart].fetch_add(1, Ordering::Relaxed) + 1;
     rearm(hart);
     crate::netstack::poll_tick(hart);
+    // Diag builds only: first tick per hart proves its timer
+    // actually fired (the M5 question), and hart 0's 100th
+    // tick summarises every hart's count, so a secondary
+    // stuck at 0 shows up in the boot log without waiting
+    // for a human to count uptime lines.
+    #[cfg(feature = "diag-m5")]
+    {
+        if tick == 1 {
+            crate::diag::dump_here(hart, "first-tick");
+        }
+        if hart == 0 && tick == 100 {
+            crate::diag::print_tick_summary();
+        }
+    }
     if tick.is_multiple_of(100) {
         crate::println!(
             "riscv: hart {} uptime {} ticks ({} ms)",
@@ -153,6 +172,22 @@ mod tests {
         assert_eq!(ticks_on(1), 0);
         assert_eq!(ticks_on(7), 0);
         assert_eq!(ticks_on(8), 0, "out of range reads as 0");
+    }
+
+    #[test]
+    fn deadline_on_rejects_out_of_range_and_arm_first_programs_it() {
+        // Out-of-range harts always read as 0. An in-range
+        // hart must NOT be asserted fresh at 0: the deadline
+        // table is process-global and tests run in parallel —
+        // arm_first_rejects_an_out_of_range_hart arms hart 0
+        // first, which is exactly how this test failed before
+        // (deadline_on(0) was 100_000, not 0).
+        assert_eq!(deadline_on(8), 0, "out of range reads as 0");
+        assert_eq!(deadline_on(usize::MAX), 0, "out of range reads as 0");
+        // Hart 7 is armed by no other test: arming it programs
+        // one tick from now (host time is 0, so 100_000).
+        assert_eq!(arm_first(7), sbi::SBI_ERR_NOT_SUPPORTED);
+        assert_eq!(deadline_on(7), next_tick(read_time()));
     }
 
     #[test]

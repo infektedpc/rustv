@@ -29,7 +29,7 @@
 //! policy). The pure `NameRegistry` is host-testable; the
 //! kernel static behind the spinlock is the live one.
 
-use crate::heap::SpinLock;
+use rustv_hal::heap::SpinLock;
 
 /// Maximum registered aliases. Five services plus spares.
 pub const MAX_NAMES: usize = 32;

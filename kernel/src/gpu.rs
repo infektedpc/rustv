@@ -52,9 +52,10 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::ptr::addr_of;
 
-use crate::virtio::{
-    legacy_used_offset, memory_barrier, negotiate, status as dev_status, Mmio, VirtioError,
-    VirtioMmio, VirtqDesc, UsedElem, DESC_F_NEXT, DESC_F_WRITE, FEAT_VERSION_1, POLL_ITERS,
+use rustv_hal::mmio::{leak_zeroed, read_volatile_u16};
+use rustv_hal::virtio::{
+    legacy_used_offset, memory_barrier, negotiate, status as dev_status, Mmio, UsedElem,
+    VirtioError, VirtioMmio, VirtqDesc, DESC_F_NEXT, DESC_F_WRITE, FEAT_VERSION_1, POLL_ITERS,
     VIRTIO_DEV_GPU,
 };
 
@@ -275,9 +276,9 @@ impl<M: Mmio> VirtioGpu<M> {
         // queue allocation: `Box::new(GpuQueueMemory::default())`
         // would build the ~8 KiB block on the 16 KiB kernel stack
         // first and overflow it into the page tables.
-        // SAFETY: all-zero is a valid `GpuQueueMemory` (plain
-        // integers and arrays only).
-        let queue = Box::leak(unsafe { Box::<GpuQueueMemory>::new_zeroed().assume_init() });
+        // All-zero is a valid `GpuQueueMemory` (plain integers
+        // and arrays only).
+        let queue = leak_zeroed::<GpuQueueMemory>();
         let desc_pa = queue as *const GpuQueueMemory as u64;
         if legacy {
             transport.setup_queue_legacy(0, QUEUE_SIZE, desc_pa);
@@ -400,9 +401,7 @@ impl<M: Mmio> VirtioGpu<M> {
         self.transport.notify(0);
         let mut iters = 0u32;
         loop {
-            let used_idx = unsafe {
-                core::ptr::read_volatile(addr_of!(self.queue.used.idx))
-            };
+            let used_idx = read_volatile_u16(addr_of!(self.queue.used.idx) as usize);
             if used_idx != self.used_idx {
                 break;
             }
@@ -547,8 +546,12 @@ impl<M: Mmio> VirtioGpu<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::virtio::reg;
     use alloc::vec::Vec;
+    use rustv_hal::mmio::{
+        copy_nonoverlapping, read_volatile_u32, read_volatile_u64, write_volatile_u16,
+        write_volatile_u32,
+    };
+    use rustv_hal::virtio::reg;
 
     /// A simulated virtio-gpu device behind the `Mmio` trait:
     /// a register file plus a command processor, which handles
@@ -635,8 +638,8 @@ mod tests {
             self.legacy_queue_base == ((self.legacy_block >> 12) as u32 as u64) << 12
         }
 
-        unsafe fn guest_u16(addr: u64) -> u16 {
-            unsafe { core::ptr::read_volatile(addr as *const u16) }
+        fn guest_u16(addr: u64) -> u16 {
+            read_volatile_u16(addr as usize)
         }
 
         fn process_queue(&mut self) {
@@ -649,14 +652,10 @@ mod tests {
             if self.avail_addr == 0 || self.desc_addr == 0 || self.used_addr == 0 {
                 return;
             }
-            let avail_idx = unsafe { Self::guest_u16(self.avail_addr + 2) };
+            let avail_idx = Self::guest_u16(self.avail_addr + 2);
             while self.next_avail != avail_idx {
                 let slot = (self.next_avail as usize) % (QUEUE_SIZE as usize);
-                let head = unsafe {
-                    core::ptr::read_volatile(
-                        (self.avail_addr + 4 + (slot * 2) as u64) as *const u16,
-                    )
-                };
+                let head = read_volatile_u16((self.avail_addr + 4 + (slot * 2) as u64) as usize);
                 self.process_chain(head);
                 self.next_avail = self.next_avail.wrapping_add(1);
             }
@@ -665,10 +664,10 @@ mod tests {
         fn process_chain(&mut self, head: u16) {
             let read_desc = |desc_addr: u64, i: u16| -> (u64, u32, u16, u16) {
                 let at = desc_addr + (i as u64) * 16;
-                let addr = unsafe { core::ptr::read_volatile(at as *const u64) };
-                let len = unsafe { core::ptr::read_volatile((at + 8) as *const u32) };
-                let flags = unsafe { core::ptr::read_volatile((at + 12) as *const u16) };
-                let next = unsafe { core::ptr::read_volatile((at + 14) as *const u16) };
+                let addr = read_volatile_u64(at as usize);
+                let len = read_volatile_u32((at + 8) as usize);
+                let flags = read_volatile_u16((at + 12) as usize);
+                let next = read_volatile_u16((at + 14) as usize);
                 (addr, len, flags, next)
             };
             let mut chain: Vec<(u64, u32, u16, u16)> = Vec::new();
@@ -689,7 +688,7 @@ mod tests {
             }
             let (req_addr, req_len, _, _) = chain[0];
             let (resp_addr, resp_len, _, _) = chain[1];
-            let cmd_type = unsafe { core::ptr::read_volatile(req_addr as *const u32) };
+            let cmd_type = read_volatile_u32(req_addr as usize);
             self.commands_seen.push(cmd_type);
             let _ = req_len;
             let resp_type = match cmd_type {
@@ -712,35 +711,25 @@ mod tests {
                         resp[40..44].copy_from_slice(&1u32.to_le_bytes());
                     }
                     let take = (resp_len as usize).min(DISPLAY_INFO_LEN);
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            resp.as_ptr(),
-                            resp_addr as *mut u8,
-                            take,
-                        );
-                    }
+                    copy_nonoverlapping(resp.as_ptr() as usize, resp_addr as usize, take);
                     resp::OK_DISPLAY_INFO
                 }
                 _ => resp::OK_NODATA,
             };
-            unsafe {
-                core::ptr::write_volatile(resp_addr as *mut u32, resp_type);
-            }
-            let used_idx = unsafe { Self::guest_u16(self.used_addr + 2) };
+            write_volatile_u32(resp_addr as usize, resp_type);
+            let used_idx = Self::guest_u16(self.used_addr + 2);
             let used_slot = (used_idx as usize) % (QUEUE_SIZE as usize);
             let elem_at = self.used_addr + 4 + (used_slot * 8) as u64;
-            unsafe {
-                core::ptr::write_volatile(elem_at as *mut u32, head as u32);
-                core::ptr::write_volatile((elem_at + 4) as *mut u32, resp_len);
-                core::ptr::write_volatile((self.used_addr + 2) as *mut u16, used_idx + 1);
-            }
+            write_volatile_u32(elem_at as usize, head as u32);
+            write_volatile_u32((elem_at + 4) as usize, resp_len);
+            write_volatile_u16((self.used_addr + 2) as usize, used_idx + 1);
         }
     }
 
     impl Mmio for SimVirtioGpu {
         fn read_u32(&mut self, offset: u32) -> u32 {
             match offset {
-                reg::MAGIC => crate::virtio::VIRTIO_MMIO_MAGIC,
+                reg::MAGIC => rustv_hal::virtio::VIRTIO_MMIO_MAGIC,
                 reg::VERSION => {
                     if self.legacy {
                         1

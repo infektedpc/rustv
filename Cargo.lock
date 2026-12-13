@@ -56,6 +56,13 @@ dependencies = [
 [[package]]
 name = "rustv-fresh-kernel"
 version = "0.1.0"
+dependencies = [
+ "rustv-hal",
+]
+
+[[package]]
+name = "rustv-hal"
+version = "0.1.0"
 
 [[package]]
 name = "rustv-init"

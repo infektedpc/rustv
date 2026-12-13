@@ -13,7 +13,7 @@
 //! yields. A full queue drops the oldest byte — keystrokes are
 //! cheap, and a blocked interrupt handler is not an option.
 
-use crate::heap::SpinLock;
+use rustv_hal::heap::SpinLock;
 
 /// Ring capacity in bytes.
 pub const INPUT_CAP: usize = 256;

@@ -26,7 +26,11 @@
 //! prints a loud warning at boot instead of failing the build — a
 //! kernel that boots without hello is more useful than no kernel.
 //! The loader reports `MissingElf` for the missing program and the
-//! spawn table answers -ENOENT for it.
+//! spawn table answers -ENOENT for it. Every candidate path is
+//! declared `rerun-if-changed`, found or not, so a program that
+//! appears (or moves up the lookup order) after a build that
+//! missed it retriggers the embed instead of leaving the stale
+//! empty file in the kernel.
 
 use std::env;
 use std::fs;
@@ -75,53 +79,63 @@ fn main() {
         .join("..")
         .join("userspace");
 
+    println!("cargo:rerun-if-env-changed=RUSTV_USERSPACE_DIR");
+
     for name in PROGRAMS {
-        let mut found: Option<PathBuf> = None;
+        // Every candidate path, in lookup order:
         // 1. The fresh tree first (the tree being built — its
-        // programs are always the current ones).
-        let ws_target = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
-            .join("..")
-            .join("target")
-            .join("riscv64gc-unknown-none-elf")
-            .join("debug")
-            .join(name);
-        if ws_target.is_file() {
-            found = Some(ws_target);
-        } else {
-            // A standalone (non-workspace) build of a fresh
-            // userspace crate lands in its own target dir.
-            let candidate = fresh_root
+        //    programs are always the current ones): the
+        //    workspace target dir, then a standalone
+        //    (non-workspace) build's own target dir.
+        // 2/3. The old tree (Joel's box via RUSTV_USERSPACE_DIR,
+        //    then this sandbox) — the fallback for the programs
+        //    the fresh tree has not rewritten yet (hello, sh,
+        //    compositor, terminal).
+        let mut candidates = vec![
+            PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+                .join("..")
+                .join("target")
+                .join("riscv64gc-unknown-none-elf")
+                .join("debug")
+                .join(name),
+            fresh_root
                 .join(name)
                 .join("target")
                 .join("riscv64gc-unknown-none-elf")
                 .join("debug")
-                .join(name);
-            if candidate.is_file() {
-                found = Some(candidate);
-            }
-        }
-        // 2/3. The old tree (Joel's box, then this sandbox) —
-        // the fallback for the programs the fresh tree has not
-        // rewritten yet (hello, sh, compositor, terminal).
-        if found.is_none() {
-            for root in [env_root.as_ref(), Some(&sandbox_root)].into_iter().flatten() {
-                let candidate = root
-                    .join(format!("rustv-{name}"))
+                .join(name),
+        ];
+        for root in [env_root.as_ref(), Some(&sandbox_root)].into_iter().flatten() {
+            candidates.push(
+                root.join(format!("rustv-{name}"))
                     .join("target")
                     .join("riscv64gc-unknown-none-elf")
                     .join("debug")
-                    .join(name);
-                if candidate.is_file() {
-                    found = Some(candidate);
-                    break;
-                }
-            }
+                    .join(name),
+            );
         }
+        // Declare EVERY candidate as a build input, found or
+        // not. Cargo only re-runs this script when a declared
+        // input changes; previously only the found ELF was
+        // declared, so a program that was missing at build
+        // time and appeared later (or appeared at a
+        // higher-priority path) never retriggered the embed —
+        // the kernel silently kept the stale empty ELF. With
+        // all candidates declared, appearance, disappearance
+        // and priority changes all re-run the lookup. The
+        // cost: cargo re-runs this script (and recompiles
+        // the kernel crate) on every build while any
+        // candidate path is missing, since a missing file
+        // cannot be fingerprinted. That is the price of
+        // never embedding stale; it is one crate.
+        for candidate in &candidates {
+            println!("cargo:rerun-if-changed={}", candidate.display());
+        }
+        let found = candidates.into_iter().find(|c| c.is_file());
         let dest = out_dir.join(format!("{name}.elf"));
         match found {
             Some(src) => {
                 fs::copy(&src, &dest).expect("copy userspace ELF");
-                println!("cargo:rerun-if-changed={}", src.display());
             }
             None => {
                 fs::write(&dest, []).expect("write empty userspace ELF");
@@ -131,6 +145,5 @@ fn main() {
                 );
             }
         }
-        println!("cargo:rerun-if-env-changed=RUSTV_USERSPACE_DIR");
     }
 }

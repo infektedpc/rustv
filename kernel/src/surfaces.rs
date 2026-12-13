@@ -131,8 +131,8 @@ impl DisplayState {
     }
 }
 
-static DISPLAY: crate::heap::SpinLock<DisplayState> =
-    crate::heap::SpinLock::new(DisplayState::new());
+static DISPLAY: rustv_hal::heap::SpinLock<DisplayState> =
+    rustv_hal::heap::SpinLock::new(DisplayState::new());
 
 /// The compositor's pid, if one has taken over the framebuffer.
 pub fn takeover_pid() -> Option<u32> {
@@ -358,7 +358,7 @@ mod tests {
     /// Serialize the tests that mutate the global surface pool:
     /// the test harness runs tests in parallel threads, and two
     /// pool tests racing would see each other's allocations.
-    static TEST_LOCK: crate::heap::SpinLock<()> = crate::heap::SpinLock::new(());
+    static TEST_LOCK: rustv_hal::heap::SpinLock<()> = rustv_hal::heap::SpinLock::new(());
 
     #[test]
     fn pack_unpack_blit_rect_roundtrips() {

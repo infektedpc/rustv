@@ -922,6 +922,25 @@ pub const NET_STATUS_HAS_DEVICE: u32 = 1;
 /// `NetStatus.flags` bit: DHCP has bound a lease.
 pub const NET_STATUS_BOUND: u32 = 2;
 
+impl NetStatus {
+    /// The 28-byte wire form `SYS_NET_STATUS` copies to the
+    /// caller: the `repr(C)` layout above, fields little-endian
+    /// (the target's native order, so the bytes match a raw
+    /// struct copy — written out field by field so the kernel
+    /// needs no unsafe to produce them).
+    pub fn to_bytes(&self) -> [u8; 28] {
+        let mut out = [0u8; 28];
+        out[0..4].copy_from_slice(&self.flags.to_le_bytes());
+        out[4..8].copy_from_slice(&self.ip.to_le_bytes());
+        out[8..12].copy_from_slice(&self.netmask.to_le_bytes());
+        out[12..16].copy_from_slice(&self.gateway.to_le_bytes());
+        out[16..20].copy_from_slice(&self.dns.to_le_bytes());
+        out[20..26].copy_from_slice(&self.mac);
+        out[26..28].copy_from_slice(&self._reserved);
+        out
+    }
+}
+
 impl NetStack {
     /// Fill the status struct for `SYS_NET_STATUS`.
     pub fn status(&self) -> NetStatus {
@@ -1298,6 +1317,25 @@ mod tests {
         assert_eq!(s.flags, NET_STATUS_HAS_DEVICE);
         assert_eq!(s.ip, 0);
         assert_eq!(s.mac, OUR_MAC);
+        // `to_bytes` is the wire form: fields little-endian at
+        // their `repr(C)` offsets, MAC at 20, reserved zero.
+        let b = NetStatus {
+            flags: 3,
+            ip: 0x0a00_020f,
+            netmask: 0xffff_ff00,
+            gateway: 0x0a00_0202,
+            dns: 0x0a00_0203,
+            mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+            _reserved: [0, 0],
+        }
+        .to_bytes();
+        assert_eq!(&b[0..4], &[3, 0, 0, 0]);
+        assert_eq!(&b[4..8], &[0x0f, 0x02, 0x00, 0x0a]);
+        assert_eq!(&b[8..12], &[0x00, 0xff, 0xff, 0xff]);
+        assert_eq!(&b[12..16], &[0x02, 0x02, 0x00, 0x0a]);
+        assert_eq!(&b[16..20], &[0x03, 0x02, 0x00, 0x0a]);
+        assert_eq!(&b[20..26], &[0x52, 0x54, 0, 0x12, 0x34, 0x56]);
+        assert_eq!(&b[26..28], &[0, 0]);
     }
 
     #[test]

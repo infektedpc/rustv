@@ -34,9 +34,9 @@ use crate::netstack;
 use crate::stack::NetStatus;
 use crate::surfaces;
 use crate::tasks::{self, TaskState, MAILBOX_CAP, MAILBOX_MSG_MAX};
-use crate::trap::TrapFrame;
 use crate::vinput::{self, INPUT_EVENT_LEN};
-use crate::{input, timer, uart};
+use crate::{input, timer};
+use rustv_hal::trap::TrapFrame;
 
 /// Syscall numbers (old tree: `rustv-syscall`).
 pub const SYS_READ: u64 = 0;
@@ -286,9 +286,9 @@ fn do_read(frame: &mut TrapFrame, hart: usize, fd: u64, buf: usize, len: usize) 
         advance(frame);
         return;
     }
-    // SAFETY: `buffer_ok` validated [buf, buf+n) against this
-    // task's regions, and SUM is set.
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, n) };
+    // `buffer_ok` validated [buf, buf+n) against this task's
+    // regions, and SUM is set (see `rustv_hal::user`).
+    let slice = rustv_hal::user::user_slice_mut(buf, n);
     let pid = current_pid(hart);
     let s = tasks::scheduler(hart);
     let Some(t) = s.task_mut(pid) else {
@@ -331,9 +331,9 @@ fn do_read_stdin(frame: &mut TrapFrame, hart: usize, buf: usize, len: usize) {
     while n < len {
         match input::pop_byte() {
             Some(b) => {
-                // SAFETY: `buffer_ok` validated [buf, buf+len)
-                // against this task's regions, and SUM is set.
-                unsafe { core::ptr::write((buf + n) as *mut u8, b) };
+                // `buffer_ok` validated [buf, buf+len) against
+                // this task's regions, and SUM is set.
+                rustv_hal::user::write_user_byte(buf + n, b);
                 n += 1;
             }
             None => break,
@@ -381,8 +381,9 @@ fn do_write(frame: &mut TrapFrame, hart: usize, fd: u64, buf: usize, len: usize)
         advance(frame);
         return;
     }
-    // SAFETY: `buffer_ok` validated [buf, buf+n); SUM is set.
-    let slice = unsafe { core::slice::from_raw_parts(buf as *const u8, n) };
+    // `buffer_ok` validated [buf, buf+n); SUM is set (see
+    // `rustv_hal::user`).
+    let slice = rustv_hal::user::user_slice(buf, n);
     let pid = current_pid(hart);
     let s = tasks::scheduler(hart);
     let Some(t) = s.task_mut(pid) else {
@@ -422,11 +423,12 @@ fn do_write_uart(frame: &mut TrapFrame, hart: usize, buf: usize, len: usize) {
         return;
     }
     let n = len.min(WRITE_MAX);
-    // SAFETY: `buffer_ok` validated [buf, buf+n); SUM is set.
-    // The whole write goes out under the print lock so two
-    // tasks on different harts cannot interleave byte-by-byte.
-    let bytes = unsafe { core::slice::from_raw_parts(buf as *const u8, n) };
-    uart::write_bytes(bytes);
+    // `buffer_ok` validated [buf, buf+n); SUM is set (see
+    // `rustv_hal::user`). The whole write goes out under the
+    // print lock so two tasks on different harts cannot
+    // interleave byte-by-byte.
+    let bytes = rustv_hal::user::user_slice(buf, n);
+    rustv_hal::uart::write_bytes(bytes);
     set_ret(frame, n as i64);
     advance(frame);
 }
@@ -456,8 +458,9 @@ fn do_open(frame: &mut TrapFrame, hart: usize, path_ptr: usize, flags: u32) {
             advance(frame);
             return;
         }
-        // SAFETY: the byte was validated above; SUM is set.
-        let b = unsafe { core::ptr::read((path_ptr + plen) as *const u8) };
+        // The byte was validated above; SUM is set (see
+        // `rustv_hal::user`).
+        let b = rustv_hal::user::read_user_byte(path_ptr + plen);
         if b == 0 {
             break;
         }
@@ -570,14 +573,15 @@ fn do_input_poll(frame: &mut TrapFrame, hart: usize, buf: usize, len: usize) {
     let pid = current_pid(hart);
     match vinput::poll(pid) {
         Some(ev) => {
-            // SAFETY: `buffer_ok` validated [buf, buf+len);
-            // SUM is set; `len >= 12` was checked above.
-            unsafe {
-                core::ptr::write((buf) as *mut u16, ev.kind);
-                core::ptr::write((buf + 2) as *mut u16, ev.ev_type);
-                core::ptr::write((buf + 4) as *mut u16, ev.code);
-                core::ptr::write((buf + 8) as *mut i32, ev.value);
-            }
+            // `buffer_ok` validated [buf, buf+len); SUM is set
+            // (see `rustv_hal::user`); `len >= 12` was checked
+            // above. Bytes 6..8 keep the caller's old contents
+            // (the event has no field there), exactly as the
+            // old per-field writes left them.
+            rustv_hal::user::write_user_u16(buf, ev.kind);
+            rustv_hal::user::write_user_u16(buf + 2, ev.ev_type);
+            rustv_hal::user::write_user_u16(buf + 4, ev.code);
+            rustv_hal::user::write_user_u32(buf + 8, ev.value as u32);
             set_ret(frame, 1);
         }
         None => set_ret(frame, -EAGAIN),
@@ -652,8 +656,9 @@ fn do_fb_blit(frame: &mut TrapFrame, hart: usize, buf: usize, len: usize, packed
         advance(frame);
         return;
     }
-    // SAFETY: `buffer_ok` validated [buf, buf+len); SUM is set.
-    let pixels = unsafe { core::slice::from_raw_parts(buf as *const u8, need) };
+    // `buffer_ok` validated [buf, buf+len); SUM is set (see
+    // `rustv_hal::user`).
+    let pixels = rustv_hal::user::user_slice(buf, need);
     let pid = current_pid(hart);
     match surfaces::fb_blit(pid, pixels, packed) {
         Ok(()) => set_ret(frame, 0),
@@ -698,8 +703,9 @@ fn do_surface_submit(
         advance(frame);
         return;
     }
-    // SAFETY: `buffer_ok` validated [buf, buf+need); SUM is set.
-    let pixels = unsafe { core::slice::from_raw_parts(buf as *const u8, need) };
+    // `buffer_ok` validated [buf, buf+need); SUM is set (see
+    // `rustv_hal::user`).
+    let pixels = rustv_hal::user::user_slice(buf, need);
     let pid = current_pid(hart);
     match surfaces::surface_submit(pid, id, packed_geom, pixels) {
         Ok(new_id) => set_ret(frame, new_id as i64),
@@ -737,8 +743,9 @@ fn do_surface_read(frame: &mut TrapFrame, hart: usize, id: u32, buf: usize, len:
         advance(frame);
         return;
     }
-    // SAFETY: `buffer_ok` validated [buf, buf+len); SUM is set.
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
+    // `buffer_ok` validated [buf, buf+len); SUM is set (see
+    // `rustv_hal::user`).
+    let slice = rustv_hal::user::user_slice_mut(buf, len);
     let pid = current_pid(hart);
     match surfaces::surface_read(pid, id, slice) {
         Ok(n) => set_ret(frame, n as i64),
@@ -788,8 +795,9 @@ fn do_task_list(frame: &mut TrapFrame, hart: usize, buf: usize, len: usize) {
         advance(frame);
         return;
     }
-    // SAFETY: `buffer_ok` validated [buf, buf+len); SUM is set.
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
+    // `buffer_ok` validated [buf, buf+len); SUM is set (see
+    // `rustv_hal::user`).
+    let slice = rustv_hal::user::user_slice_mut(buf, len);
     let n = surfaces::task_list(slice);
     set_ret(frame, n as i64);
     advance(frame);
@@ -820,16 +828,10 @@ fn do_net_status(frame: &mut TrapFrame, hart: usize, buf: usize) {
         advance(frame);
         return;
     }
-    // SAFETY: `buffer_ok` validated [buf, buf+28); SUM is set.
-    let slice =
-        unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, size_of::<NetStatus>()) };
-    let bytes = unsafe {
-        core::slice::from_raw_parts(
-            &st as *const NetStatus as *const u8,
-            size_of::<NetStatus>(),
-        )
-    };
-    slice.copy_from_slice(bytes);
+    // `buffer_ok` validated [buf, buf+28); SUM is set (see
+    // `rustv_hal::user`).
+    let slice = rustv_hal::user::user_slice_mut(buf, size_of::<NetStatus>());
+    slice.copy_from_slice(&st.to_bytes());
     set_ret(frame, 0);
     advance(frame);
 }
@@ -894,8 +896,9 @@ fn do_spawn_inner(frame: &mut TrapFrame, hart: usize, path_ptr: usize, caps: u32
             advance(frame);
             return;
         }
-        // SAFETY: the byte was validated above; SUM is set.
-        let b = unsafe { core::ptr::read((path_ptr + plen) as *const u8) };
+        // The byte was validated above; SUM is set (see
+        // `rustv_hal::user`).
+        let b = rustv_hal::user::read_user_byte(path_ptr + plen);
         if b == 0 {
             break;
         }
@@ -954,11 +957,10 @@ fn do_msg_send(frame: &mut TrapFrame, hart: usize, dst: u32, buf: usize, len: us
         advance(frame);
         return;
     }
-    let mut payload = Vec::with_capacity(len);
-    for i in 0..len {
-        // SAFETY: `buffer_ok` validated the range; SUM is set.
-        payload.push(unsafe { core::ptr::read((buf + i) as *const u8) });
-    }
+    let mut payload = alloc::vec![0u8; len];
+    // `buffer_ok` validated the range; SUM is set (see
+    // `rustv_hal::user`).
+    rustv_hal::user::copy_from_user(&mut payload, buf);
     // M6 (R4): the kernel stamps the envelope — the sender's
     // verified pid and its capability summary, computed from
     // the sender's handle table — onto the message at send
@@ -1057,10 +1059,9 @@ fn do_msg_recv(
                     let n = if stamped {
                         write_mailbox_envelope(buf, &msg)
                     } else {
-                        for (i, b) in msg.payload.iter().enumerate() {
-                            // SAFETY: `buffer_ok` validated; SUM is set.
-                            unsafe { core::ptr::write((buf + i) as *mut u8, *b) };
-                        }
+                        // `buffer_ok` validated; SUM is set
+                        // (see `rustv_hal::user`).
+                        rustv_hal::user::copy_to_user(buf, &msg.payload);
                         msg.payload.len()
                     };
                     tasks::note_mailbox_pop(pid);
@@ -1082,7 +1083,6 @@ fn do_msg_recv(
                         return;
                     }
                     t.state = TaskState::BlockedRecv;
-                    t.blocked_frame = frame as *mut TrapFrame;
                     blocked_now = true;
                 }
             }
@@ -1107,22 +1107,16 @@ pub const MAILBOX_MSG_HEADER_LEN: usize = 9;
 /// return the bytes written. The caller checks the length.
 fn write_mailbox_envelope(buf: usize, msg: &tasks::QueuedMsg) -> usize {
     let n = msg.payload.len();
-    // SAFETY: the caller validated [buf, buf + 9 + n) against
-    // this task's regions, and SUM is set.
-    unsafe {
-        core::ptr::write(buf as *mut u8, (msg.sender_pid & 0xff) as u8);
-        core::ptr::write((buf + 1) as *mut u8, ((msg.sender_pid >> 8) & 0xff) as u8);
-        core::ptr::write((buf + 2) as *mut u8, ((msg.sender_pid >> 16) & 0xff) as u8);
-        core::ptr::write((buf + 3) as *mut u8, ((msg.sender_pid >> 24) & 0xff) as u8);
-        core::ptr::write((buf + 4) as *mut u8, (msg.sender_caps & 0xff) as u8);
-        core::ptr::write((buf + 5) as *mut u8, ((msg.sender_caps >> 8) & 0xff) as u8);
-        core::ptr::write((buf + 6) as *mut u8, ((msg.sender_caps >> 16) & 0xff) as u8);
-        core::ptr::write((buf + 7) as *mut u8, ((msg.sender_caps >> 24) & 0xff) as u8);
-        core::ptr::write((buf + 8) as *mut u8, n as u8);
-        for (i, b) in msg.payload.iter().enumerate() {
-            core::ptr::write((buf + MAILBOX_MSG_HEADER_LEN + i) as *mut u8, *b);
-        }
-    }
+    // The caller validated [buf, buf + 9 + n) against this
+    // task's regions, and SUM is set (see `rustv_hal::user`).
+    // Header is little-endian, byte-identical to the old
+    // per-field writes.
+    let mut header = [0u8; MAILBOX_MSG_HEADER_LEN];
+    header[..4].copy_from_slice(&msg.sender_pid.to_le_bytes());
+    header[4..8].copy_from_slice(&msg.sender_caps.to_le_bytes());
+    header[8] = n as u8;
+    rustv_hal::user::copy_to_user(buf, &header);
+    rustv_hal::user::copy_to_user(buf + MAILBOX_MSG_HEADER_LEN, &msg.payload);
     MAILBOX_MSG_HEADER_LEN + n
 }
 
@@ -1143,11 +1137,10 @@ fn read_user_bytes(hart: usize, ptr: usize, len: usize, max: usize) -> Option<Ve
     if !ok {
         return None;
     }
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        // SAFETY: `buffer_ok` validated the range; SUM is set.
-        out.push(unsafe { core::ptr::read((ptr + i) as *const u8) });
-    }
+    let mut out = alloc::vec![0u8; len];
+    // `buffer_ok` validated the range; SUM is set (see
+    // `rustv_hal::user`).
+    rustv_hal::user::copy_from_user(&mut out, ptr);
     Some(out)
 }
 
@@ -1351,7 +1344,6 @@ fn do_terminate(frame: &mut TrapFrame, hart: usize, pid: u32) {
     t.dying = true;
     if t.state == TaskState::BlockedRecv {
         t.state = TaskState::Ready;
-        t.blocked_frame = core::ptr::null_mut();
     }
     set_ret(frame, 0);
     advance(frame);
@@ -1415,7 +1407,6 @@ pub(crate) fn notify_exit(hart: usize, pid: u32, code: i32) {
                 tasks::note_mailbox_push(INIT_PID);
                 if was_blocked {
                     init.state = TaskState::Ready;
-                    init.blocked_frame = core::ptr::null_mut();
                 }
             }
         }

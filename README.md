@@ -23,19 +23,27 @@ the emulator's HSM does not start secondaries). M6 status:
 (sandbox; on-box check owed). M7 status: **display surface
 pipeline — blit cap derived from the reported display size,
 terminal relay pinned, first frame on a fresh boot; 168/168
-tests, zero faults; proven on Joel's box 2026-12-10**).
-M8 status: **networking,
+tests, zero faults** (sandbox; booted on risky/rv64-emu, but
+the emulator has no display, so no frame was ever seen on a
+screen — frames in QEMU's GTK window are owed on-box, see
+PLAN.md M7). M8 status: **networking,
 first slice — Ethernet + ARP + DHCP + ICMP echo, kernel-side
 stack, `net` service (`ping <ip>` / `status`); 214/214 tests,
 zero faults** (sandbox; the emulator has no virtio-net
 device, so no real DHCP/ping exchange happened here — the
 lease + ping to the QEMU gateway 10.0.2.2 is owed on-box;
-DNS is next, not built yet).
+DNS is next, not built yet). HAL status: **all kernel unsafe
+moved into the `rustv-hal` crate (`hal/`); kernel crate at
+zero unsafe, enforced by `deny(unsafe_code)`; merged with
+M7–M8 on branch `hal-m7m8` (local, unpushed), 230/230 tests,
+booted in the sandbox emulator** (see `HAL-SAFETY.md` for the
+census; on-box proofs below still owed).
 
 ## Known open items
 
-- **M5 secondary-hart timer/IPI issue (unresolved on real QEMU):** under `-smp 4` on Joel's QEMU the display goes black and sh/hello/compositor never run — secondary harts appear never to take a timer or IPI trap, so their schedulers never run. A diag kernel (not in this repo) prints per-hart `sip`/`sie`/`sstatus`/`stvec`/`stimecmp`/`time`/`deadline` to pin down whether it is `stvec` or `stimecmp`; that on-box boot is still owed.
-- **On-box checks owed:** M6 manifest boot + `initctl status`/`stop` on real QEMU with disk, `-smp 4`. All M1–M6 gates pass in the sandbox only; the emulator's HSM never starts secondaries.
+- **M5 secondary-hart timer/IPI issue (unresolved on real QEMU):** under `-smp 4` on Joel's QEMU the display goes black and sh/hello/compositor never run — secondary harts appear never to take a timer or IPI trap, so their schedulers never run. A diag kernel now exists in this repo, feature-gated (`kernel/src/diag.rs`, `--features diag-m5` on `rustv-fresh-kernel`): it prints per-hart `sip`/`sie`/`sstatus`/`stvec`/`sscratch`/`time`/`deadline`/`ticks` at `secondary-armed`, on each hart's first tick, and a tick summary from hart 0 at tick 100, to pin down whether it is `stvec`, `sie`/`sstatus`, or the timer programming. It does NOT read `stimecmp` directly (Sstc may not be implemented — reading it would fault); the SBI-programmed deadline is the proxy. That on-box diag boot is still owed — see `DIAG-M5.md` for the exact QEMU command. The diag code is temporary (design rule 4) and off by default; it survived the HAL merge (branch `hal-m7m8`), and a sandbox diag boot of the merged kernel shows hart 0's lines only, because the emulator never starts secondaries.
+- **On-box checks owed (merged tree):** boot on real QEMU with disk, `-smp 4` — manifest services up, typed `help`/`ls`, `initctl status`/`stop`. Every gate so far passes in the sandbox only; the emulator's HSM never starts secondaries, so secondary-hart behaviour is unproven anywhere except host tests.
+- **Display frames owed on-box:** M7's pipeline is proven by host tests against the simulated GPU and by sandbox boots, but the emulator has no display — nobody has seen a frame yet. Frames + terminal text in QEMU's GTK window on Joel's box are the proof (PLAN.md M7: "do not claim the display is proven until Joel's on-box boot says so").
 - **M8 on-box check owed:** DHCP lease + ping to the QEMU gateway (10.0.2.2) on real QEMU with disk, `-smp 4` — `msg 3 net status` should show the lease, `msg 3 net ping 10.0.2.2` should print a round-trip time. The sandbox emulator has no virtio-net device, so the exchange is proven only by host tests against a fake peer. The M5 secondary-hart timer/IPI issue is still unresolved (diag1 boot owed) and could black-screen the on-box boot the same way M5 did. DNS is the next networking step, after the on-box DHCP/ping proof.
 - **M6 frozen ELF lost (2026-12-09):** M7's first `scripts/build-ordered.sh` run used the script's stale default name and overwrote `builds/rustv-fresh-kernel-m6` with the M7 binary; the mislabelled file was deleted. The M6 binary is gone from the workspace — its source is on GitHub at head `1eb27a63` and M7 supersedes it. The script default is now m8.
 
@@ -43,24 +51,37 @@ DNS is next, not built yet).
 
 ```
 rustv-fresh/
-  Cargo.toml            workspace (single member: kernel)
-  .cargo/config.toml    riscv64 target rustflags (linker script, panic=abort)
+  Cargo.toml            workspace (hal, kernel, userspace/*)
+  .cargo/config.toml    riscv64 target rustflags (panic=abort)
+  hal/                  rustv-hal: every unsafe site in the kernel,
+                        behind safe APIs (see HAL-DESIGN.md,
+                        HAL-SAFETY.md for the census)
+    src/                cell, context, csr, dtb, heap, mmio, plic,
+                        sbi, task, trap, uart, user, virtio, vm
   kernel/
-    Cargo.toml          rustv-fresh-kernel (lib + bin)
+    Cargo.toml          rustv-fresh-kernel (lib + bin; deny(unsafe_code))
+    build.rs            embeds the prebuilt userspace ELFs
     linker.ld           .text at 0x80200000, per-hart stacks (8 x 16 KiB), 16 MiB heap
     src/
-      lib.rs            kernel_main, secondary_main, print!/println!, park, linker-script tests
+      lib.rs            kernel_main, secondary_main, print!/println!, park
       main.rs           _start (BSS clear, double-boot guard, hart election, calls kernel_main)
-      uart.rs           16550 UART0 driver (init table, THR writes, RX drain, unit tests)
-      heap.rs           free-list allocator over the 16 MiB reservation (global allocator)
-      vm.rs             Sv39 identity map (1 GiB RAM + 2 MiB MMIO leaves, satp)
-      sbi.rs            SBI TIME + HSM ecalls (TIME 0x54494D45, HSM 0x48534D)
+      start.rs          _start assembly (the scoped unsafe_code allow)
       smp.rs            per-hart stacks, HARTS_UP mask, bring_up via SBI HSM
-      timer.rs          10 ms tick (10 MHz timebase), drift-free re-arm, tick print
-      plic.rs           PLIC init/claim/complete, UART IRQ 10, external handler
-      trap.rs           trap entry asm + 288-byte frame + handler (SIE off throughout)
+      timer.rs          10 ms tick (10 MHz timebase), drift-free re-arm, net poll hook
+      trap.rs           trap dispatch + scheduler glue (entry asm lives in hal)
+      stack.rs          Ethernet/ARP/DHCP/ICMP codecs + state machines (M8)
+      netstack.rs       net subsystem: device + stack behind one lock (M8)
+      net.rs            virtio-net driver: transmit / poll_rx (M8)
+      diag.rs           M5 secondary-hart diagnostics (feature diag-m5, off by default)
+      ...               blk, devices, elf, fs, gpu, handles, input, ipc,
+                        names, partition, rustfs, surfaces, syscall,
+                        tasks, userspace, vinput
+  userspace/            proto, rt, init, seat, initctl, net
   run-qemu.sh           build + boot (QEMU on Joel's box, rv64-emu in the sandbox)
-  PLAN.md               milestone roadmap M1–M7
+  PLAN.md               milestone roadmap M1–M8
+  HAL-DESIGN.md         HAL split design + trust boundary
+  HAL-SAFETY.md         unsafe census (107 sites, all in hal/)
+  DIAG-M5.md            M5 diag kernel: build, run, how to read it
 ```
 
 ## Build
@@ -122,8 +143,8 @@ on Joel's QEMU in M1.)
 ## Gate (every milestone, full gate, not just changed code)
 
 ```sh
-cargo test --lib            # host unit tests (30 in M2)
-cargo build --target riscv64gc-unknown-none-elf
+scripts/gate-diag.sh        # fmt, tests plain + diag, clippy host +
+                            # target, plain + diag builds (230/230)
 ./run-qemu.sh               # boot to the milestone's target state
 ```
 
@@ -155,10 +176,12 @@ testable code lives in the library, by design.
 - The double-boot guard from the old tree's round 11 is kept:
   `_start` does an `amoswap` test-and-set on `BOOT_STARTED` (in
   `.data`, never `.bss`) and parks any second entry in `wfi`.
-- **Cargo does not track `linker.ld`**: editing the linker script
-  does not trigger a rebuild. After changing it, `touch
-  kernel/src/main.rs` (or `cargo clean -p rustv-fresh-kernel`)
-  before rebuilding. M1 already bit us on this once.
+- **Cargo does not track `linker.ld` by itself**: `kernel/build.rs`
+  declares it `rerun-if-changed`, so editing it does rebuild now.
+  M1 bit us on this once, before the declaration existed. The same
+  script declares every userspace-ELF candidate path, so a program
+  that appears after a build that missed it retriggers the embed
+  instead of leaving a stale empty ELF in the kernel.
 - Linux material stays OUT of RustV entirely (no rustix/nix,
   signalfd/epoll, /proc, DRM ioctls, evdev, musl binaries, or
   Linux boot commands). The init/syscall/IPC design follows

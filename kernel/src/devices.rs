@@ -7,7 +7,7 @@
 //! (on the emulator the fault is not even delegated to S-mode,
 //! so a blind probe of slot 4 killed the boot). The DTB is
 //! parsed before Sv39 goes live (`discover_dtb`, called from
-//! `rustv_kernel_main` before `vm::init`); `init_all` probes
+//! `rustv_kernel_main` before `rustv_hal::vm::init`); `init_all` probes
 //! only the stashed bases, in DTB order. "Slot `i`" below is
 //! the DTB order index, and IRQ for slot `i` is `1 + i` — the
 //! DTB lists the nodes in address order with matching
@@ -47,77 +47,86 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use rustv_hal::cell::StaticCell;
+use rustv_hal::dtb::{self, MAX_VIRTIO_NODES};
+use rustv_hal::virtio::{
+    PhysMmio, VirtioMmio, VIRTIO_DEV_BLK, VIRTIO_DEV_GPU, VIRTIO_DEV_INPUT, VIRTIO_DEV_NET,
+    VIRTIO_SLOT_COUNT,
+};
+
 use crate::blk::VirtioBlkDisk;
-use crate::dtb::{self, MAX_VIRTIO_NODES};
 use crate::fs;
 use crate::gpu::VirtioGpu;
 use crate::net::VirtioNetDevice;
 use crate::netstack;
 use crate::vinput::{self, InputEvent, VirtioInputDevice};
-use crate::virtio::{PhysMmio, VirtioMmio, VIRTIO_DEV_BLK, VIRTIO_DEV_GPU, VIRTIO_DEV_INPUT, VIRTIO_DEV_NET, VIRTIO_SLOT_COUNT};
 
 /// The GPU, once brought up (kept for the surface layer's
 /// `fb_blit`).
-static GPU: crate::heap::SpinLock<Option<VirtioGpu<PhysMmio>>> =
-    crate::heap::SpinLock::new(None);
+static GPU: rustv_hal::heap::SpinLock<Option<VirtioGpu<PhysMmio>>> =
+    rustv_hal::heap::SpinLock::new(None);
 
 /// The input devices, once brought up (drained by
 /// `drain_input`).
-static INPUT_DEVS: crate::heap::SpinLock<Vec<VirtioInputDevice<PhysMmio>>> =
-    crate::heap::SpinLock::new(Vec::new());
+static INPUT_DEVS: rustv_hal::heap::SpinLock<Vec<VirtioInputDevice<PhysMmio>>> =
+    rustv_hal::heap::SpinLock::new(Vec::new());
 
 /// The virtio-mmio bases from the DTB (see `discover_dtb`),
-/// in DTB order.
-static mut DTB_BASES: [u64; MAX_VIRTIO_NODES] = [0; MAX_VIRTIO_NODES];
+/// in DTB order. Behind a HAL `StaticCell` (phase 5): the
+/// stash is written once by `discover_dtb` at boot, with SIE
+/// off, and only read by `init_all` after this returns — the
+/// cell's caller contract, upheld by construction (the same
+/// discipline as `SCHEDULERS` in `tasks.rs`).
+static DTB_BASES: StaticCell<[u64; MAX_VIRTIO_NODES]> = StaticCell::new([0; MAX_VIRTIO_NODES]);
 /// How many entries of `DTB_BASES` are live.
-static mut DTB_BASE_COUNT: usize = 0;
+static DTB_BASE_COUNT: StaticCell<usize> = StaticCell::new(0);
 /// The DTB `memory` node's `(base, size)` (see `discover_dtb`):
 /// the RAM the firmware says this machine has. `None` when the
 /// DTB has no memory node — the kernel must not assume a size
 /// then (M7 assumed 1 GiB and died on a 128 MiB machine).
-static mut RAM_INFO: Option<(u64, u64)> = None;
+/// Behind a `StaticCell` under the same contract as
+/// `DTB_BASES`: written once by `discover_dtb` at boot, SIE
+/// off, read by the fit check after it returns.
+static RAM_INFO: StaticCell<Option<(u64, u64)>> = StaticCell::new(None);
 /// The DTB blob's `totalsize` (0 when the DTB was missing or
-/// malformed), for the fit check's DTB-overlap test.
-static mut DTB_SIZE: usize = 0;
+/// malformed), for the fit check's DTB-overlap test. Same
+/// `StaticCell` contract as `RAM_INFO`.
+static DTB_SIZE: StaticCell<usize> = StaticCell::new(0);
 
 /// Parse the DTB at `dtb_ptr` (physical addresses still live)
 /// and stash the virtio-mmio bases for `init_all`, plus the
 /// `memory` node's RAM range and the blob size for the
-/// userspace fit check. Call before `vm::init` enables Sv39 —
-/// afterwards the emulator's DTB is unmapped (it sits inside
-/// the userspace carve-out). A DTB with no virtio nodes stashes
-/// zero bases, and `init_all` boots without devices; a DTB
-/// with no memory node stashes `None` for the RAM range, and
-/// the boot fails cleanly at the fit check instead of assuming
-/// a RAM size.
+/// userspace fit check. Call before `rustv_hal::vm::init`
+/// enables Sv39 — afterwards the emulator's DTB is unmapped
+/// (it sits inside the userspace carve-out). A DTB with no
+/// virtio nodes stashes zero bases, and `init_all` boots
+/// without devices; a DTB with no memory node stashes `None`
+/// for the RAM range, and the boot fails cleanly at the fit
+/// check instead of assuming a RAM size.
 pub fn discover_dtb(dtb_ptr: usize) {
-    // SAFETY: boot path, SIE off; the stash is written here
-    // and only read by `init_all` / the fit check after this
-    // returns.
-    unsafe {
-        let count = dtb::virtio_mmio_bases(
-            dtb_ptr as *const u8,
-            &mut *core::ptr::addr_of_mut!(DTB_BASES),
-        );
-        *core::ptr::addr_of_mut!(DTB_BASE_COUNT) = count;
-        *core::ptr::addr_of_mut!(RAM_INFO) = dtb::memory_region(dtb_ptr as *const u8);
-        *core::ptr::addr_of_mut!(DTB_SIZE) = dtb::blob_size(dtb_ptr as *const u8).unwrap_or(0);
-    }
+    // Boot path, SIE off; the stash is written here and only
+    // read by `init_all` / the fit check after this returns
+    // (see the `StaticCell` contract on `DTB_BASES`).
+    let count = dtb::virtio_mmio_bases(dtb_ptr, DTB_BASES.get_mut());
+    *DTB_BASE_COUNT.get_mut() = count;
+    *RAM_INFO.get_mut() = dtb::memory_region(dtb_ptr);
+    *DTB_SIZE.get_mut() = dtb::blob_size(dtb_ptr).unwrap_or(0);
 }
 
 /// The RAM range the DTB's `memory` node reports: `(base, size)`.
 /// `None` when the DTB had no memory node.
 pub fn ram_info() -> Option<(u64, u64)> {
-    // SAFETY: a plain read, with SIE off; the stash is written
-    // by `discover_dtb` before this runs.
-    unsafe { *core::ptr::addr_of!(RAM_INFO) }
+    // A plain read, with SIE off; the stash is written by
+    // `discover_dtb` before this runs (see the `StaticCell`
+    // contract on `RAM_INFO`).
+    *RAM_INFO.get_mut()
 }
 
 /// The DTB blob's `totalsize` (0 when the DTB was missing or
 /// malformed).
 pub fn dtb_size() -> usize {
-    // SAFETY: as in `ram_info`.
-    unsafe { *core::ptr::addr_of!(DTB_SIZE) }
+    // As in `ram_info`.
+    *DTB_SIZE.get_mut()
 }
 
 /// True when a GPU was brought up.
@@ -168,14 +177,11 @@ fn fmt_mac(mac: [u8; 6]) -> alloc::string::String {
 /// userspace loads — the disk mount happens here, so the fs
 /// self-test's result is on the boot line before init spawns.
 pub fn init_all() {
-    // SAFETY: a plain read, with SIE off; the stash is written
-    // by `discover_dtb` before this runs.
-    let (bases, count) = unsafe {
-        (
-            *core::ptr::addr_of!(DTB_BASES),
-            *core::ptr::addr_of!(DTB_BASE_COUNT),
-        )
-    };
+    // A plain read, with SIE off; the stash is written by
+    // `discover_dtb` before this runs. The bases are copied
+    // out of the cells so no `&mut` is held during bring-up.
+    let bases = *DTB_BASES.get_mut();
+    let count = *DTB_BASE_COUNT.get_mut();
     if count == 0 {
         crate::println!("virtio: no virtio-mmio nodes in DTB; booting without devices");
         return;
@@ -183,10 +189,10 @@ pub fn init_all() {
     let mut found = 0;
     for (slot, &base) in bases[..count].iter().enumerate() {
         let base = base as usize;
-        // SAFETY: the base came from the DTB's `reg` (a mapped
+        // The base came from the DTB's `reg` (a mapped
         // virtio-mmio block — see `vm.rs`); the probe only reads
         // the magic/version/device-id registers.
-        let mut probe = unsafe { VirtioMmio::new(PhysMmio::new(base)) };
+        let mut probe = VirtioMmio::new(PhysMmio::open(base));
         let Some(device_id) = probe.probe_device_id() else {
             continue;
         };
@@ -209,9 +215,9 @@ pub fn init_all() {
 /// Bring up the block device at `slot` and mount the rustfs
 /// partition from it, then run the fs self-test.
 fn init_blk(slot: usize, base: usize) {
-    // SAFETY: the slot base is a mapped virtio-mmio block; the
-    // driver owns the transport from here.
-    let mmio = unsafe { PhysMmio::new(base) };
+    // The slot base is a mapped virtio-mmio block; the driver
+    // owns the transport from here.
+    let mmio = PhysMmio::open(base);
     match VirtioBlkDisk::new(mmio) {
         Ok(disk) => {
             let sectors = disk.sectors();
@@ -239,8 +245,8 @@ fn init_blk(slot: usize, base: usize) {
 
 /// Bring up the GPU at `slot`.
 fn init_gpu(slot: usize, base: usize) {
-    // SAFETY: as in `init_blk`.
-    let mmio = unsafe { PhysMmio::new(base) };
+    // As in `init_blk`.
+    let mmio = PhysMmio::open(base);
     match VirtioGpu::new(mmio) {
         Ok(gpu) => {
             let (w, h) = (gpu.width(), gpu.height());
@@ -256,8 +262,8 @@ fn init_gpu(slot: usize, base: usize) {
 /// Bring up the input device at `slot`, classify it, and keep it
 /// for the IRQ drain.
 fn init_input(slot: usize, base: usize) {
-    // SAFETY: as in `init_blk`.
-    let mmio = unsafe { PhysMmio::new(base) };
+    // As in `init_blk`.
+    let mmio = PhysMmio::open(base);
     match VirtioInputDevice::new(mmio) {
         Ok(dev) => {
             let kind = match dev.kind() {
@@ -277,8 +283,8 @@ fn init_input(slot: usize, base: usize) {
 /// Bring up the net device at `slot`, report its MAC, and hand
 /// it to the network subsystem (which starts DHCP at once).
 fn init_net(slot: usize, base: usize) {
-    // SAFETY: as in `init_blk`.
-    let mmio = unsafe { PhysMmio::new(base) };
+    // As in `init_blk`.
+    let mmio = PhysMmio::open(base);
     match VirtioNetDevice::new(mmio) {
         Ok(dev) => {
             let mac = dev.mac();

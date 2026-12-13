@@ -49,7 +49,7 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::heap::SpinLock;
+use rustv_hal::heap::SpinLock;
 use crate::{smp, tasks};
 use crate::tasks::QueuedMsg;
 
@@ -106,7 +106,6 @@ pub fn deliver_local(dst: u32, msg: QueuedMsg, hart: usize) -> Result<usize, Del
     tasks::note_mailbox_push(dst);
     if was_blocked {
         d.state = tasks::TaskState::Ready;
-        d.blocked_frame = core::ptr::null_mut();
     }
     Ok(len)
 }

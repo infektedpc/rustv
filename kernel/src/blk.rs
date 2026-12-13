@@ -49,12 +49,12 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use core::ptr::addr_of;
 
-use crate::virtio::{
-    legacy_used_offset, memory_barrier, negotiate, status as dev_status, Mmio, VirtioError,
-    VirtioMmio, VirtqDesc, UsedElem, DESC_F_NEXT, DESC_F_WRITE, FEAT_VERSION_1, POLL_ITERS,
+use rustv_hal::mmio::{leak_zeroed, read_volatile_u16};
+use rustv_hal::virtio::{
+    legacy_used_offset, memory_barrier, negotiate, status as dev_status, Mmio, UsedElem,
+    VirtioError, VirtioMmio, VirtqDesc, DESC_F_NEXT, DESC_F_WRITE, FEAT_VERSION_1, POLL_ITERS,
     VIRTIO_DEV_BLK,
 };
 
@@ -238,7 +238,7 @@ impl<M: Mmio> VirtioBlkDisk<M> {
             return Err(VirtioError::QueueTooSmall);
         }
         // The queue block is heap-constructed in place
-        // (`Box::new_zeroed` + `assume_init`): it is ~8 KiB, and
+        // (`rustv_hal::mmio::leak_zeroed`): it is ~8 KiB, and
         // `Box::new(QueueMemory::default())` would build it on the
         // 16 KiB kernel stack first — the return slot plus the
         // builder's frame overflow the stack into the heap and
@@ -249,10 +249,7 @@ impl<M: Mmio> VirtioBlkDisk<M> {
         // (`NetQueueMemory` on a 64 KiB boot stack). All-zero is
         // a valid queue block (plain integers and arrays), so the
         // zeroed box needs no further init.
-        // SAFETY: all-zero is a valid `QueueMemory` (plain
-        // integers and arrays only), and `new_zeroed` zeroes
-        // the whole allocation.
-        let queue = Box::leak(unsafe { Box::<QueueMemory>::new_zeroed().assume_init() });
+        let queue = leak_zeroed::<QueueMemory>();
         // The block base is the descriptor table's address (the
         // rings live in the one allocation — the device sees
         // physical addresses; VA == PA under the identity map).
@@ -301,15 +298,13 @@ impl<M: Mmio> VirtioBlkDisk<M> {
     /// differs by direction — it *writes* the buffer on a read
     /// and only *reads* it on a write — and the caller's slice
     /// (`&mut [u8]` for reads, `&[u8]` for writes) must not be
-    /// re-typed to match. The caller guarantees the buffer lives
-    /// for the call and is a whole number of sectors of at most
-    /// [`MAX_SECTORS_PER_REQUEST`] sectors.
-    ///
-    /// # Safety
-    ///
-    /// `buf` must point at `buf_len` readable (and, for `IN`,
-    /// writable) bytes for the duration of the call.
-    unsafe fn request(
+    /// re-typed to match. This fn never dereferences `buf`
+    /// itself: it only hands the address to the device in a
+    /// descriptor. The caller guarantees the buffer lives for
+    /// the call and is a whole number of sectors of at most
+    /// [`MAX_SECTORS_PER_REQUEST`] sectors (a FLUSH passes
+    /// null/0 and builds no data descriptor).
+    fn request(
         &mut self,
         op: u32,
         sector: u64,
@@ -377,9 +372,7 @@ impl<M: Mmio> VirtioBlkDisk<M> {
         // the read must not be cached or hoisted out of the loop).
         let mut iters = 0u32;
         loop {
-            let used_idx = unsafe {
-                core::ptr::read_volatile(addr_of!(self.queue.used.idx))
-            };
+            let used_idx = read_volatile_u16(addr_of!(self.queue.used.idx) as usize);
             if used_idx != self.used_idx {
                 break;
             }
@@ -429,15 +422,17 @@ impl<M: Mmio> VirtioBlkDisk<M> {
         let mut done = 0usize;
         while done < buf_len {
             let take = (buf_len - done).min(MAX_SECTORS_PER_REQUEST as usize * SECTOR_SIZE);
-            // SAFETY: `buf` points at `buf_len` bytes for the
-            // call (the caller's contract — see `request`), and
+            // `buf` points at `buf_len` bytes for the call (the
+            // caller's contract — see `request`), and
             // `done + take <= buf_len`, so the chunk pointer is
             // in bounds; the device access is bounded by the
-            // request itself.
-            let chunk = unsafe { buf.add(done) };
-            // SAFETY: as above — the chunk pointer is in bounds
-            // for the request's duration.
-            unsafe { self.request(op, sector, chunk, take) }.map_err(|e| match e {
+            // request itself. (`wrapping_add` is the safe form
+            // of the offset — it equals `add` for an in-bounds
+            // pointer, and `request` never dereferences it.)
+            let chunk = buf.wrapping_add(done);
+            // As above — the chunk pointer is in bounds for the
+            // request's duration.
+            self.request(op, sector, chunk, take).map_err(|e| match e {
                 VirtioError::Timeout => BlockError::Timeout,
                 VirtioError::DeviceStatus(_) => BlockError::DeviceError,
                 VirtioError::OutOfRange => BlockError::OutOfRange,
@@ -475,9 +470,9 @@ impl<M: Mmio> VirtioBlkDisk<M> {
         // A FLUSH request has no data buffer: the chain is
         // header + status only (two descriptors), and the used
         // length the device reports is 1 (the status byte alone).
-        // SAFETY: null pointer with length 0 — `request` never
+        // Null pointer with length 0 — `request` never
         // dereferences it (a flush builds no data descriptor).
-        unsafe { self.request(req::FLUSH, 0, core::ptr::null_mut(), 0) }
+        self.request(req::FLUSH, 0, core::ptr::null_mut(), 0)
             .map_err(|_| BlockError::DeviceError)
     }
 
@@ -492,9 +487,13 @@ impl<M: Mmio> VirtioBlkDisk<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::virtio::reg;
     use alloc::vec;
     use alloc::vec::Vec;
+    use rustv_hal::mmio::{
+        copy_nonoverlapping, read_volatile_u32, read_volatile_u64, write_volatile_u16,
+        write_volatile_u32, write_volatile_u8,
+    };
+    use rustv_hal::virtio::reg;
 
     /// A simulated virtio-blk device behind the `Mmio` trait:
     /// a register file plus a backing store, which processes
@@ -624,8 +623,8 @@ mod tests {
             (self.backing.len() / SECTOR_SIZE) as u64
         }
 
-        unsafe fn guest_u16(addr: u64) -> u16 {
-            unsafe { core::ptr::read_volatile(addr as *const u16) }
+        fn guest_u16(addr: u64) -> u16 {
+            read_volatile_u16(addr as usize)
         }
 
         fn process_queue(&mut self) {
@@ -638,14 +637,10 @@ mod tests {
             if self.avail_addr == 0 || self.desc_addr == 0 || self.used_addr == 0 {
                 return;
             }
-            let avail_idx = unsafe { Self::guest_u16(self.avail_addr + 2) };
+            let avail_idx = Self::guest_u16(self.avail_addr + 2);
             while self.next_avail != avail_idx {
                 let slot = (self.next_avail as usize) % (QUEUE_SIZE as usize);
-                let head = unsafe {
-                    core::ptr::read_volatile(
-                        (self.avail_addr + 4 + (slot * 2) as u64) as *const u16,
-                    )
-                };
+                let head = read_volatile_u16((self.avail_addr + 4 + (slot * 2) as u64) as usize);
                 self.process_chain(head);
                 self.next_avail = self.next_avail.wrapping_add(1);
             }
@@ -654,10 +649,10 @@ mod tests {
         fn process_chain(&mut self, head: u16) {
             let read_desc = |desc_addr: u64, i: u16| -> (u64, u32, u16, u16) {
                 let at = desc_addr + (i as u64) * 16;
-                let addr = unsafe { core::ptr::read_volatile(at as *const u64) };
-                let len = unsafe { core::ptr::read_volatile((at + 8) as *const u32) };
-                let flags = unsafe { core::ptr::read_volatile((at + 12) as *const u16) };
-                let next = unsafe { core::ptr::read_volatile((at + 14) as *const u16) };
+                let addr = read_volatile_u64(at as usize);
+                let len = read_volatile_u32((at + 8) as usize);
+                let flags = read_volatile_u16((at + 12) as usize);
+                let next = read_volatile_u16((at + 14) as usize);
                 (addr, len, flags, next)
             };
             let mut chain: Vec<(u64, u32, u16, u16)> = Vec::new();
@@ -679,8 +674,8 @@ mod tests {
             }
             let (hdr_addr, _, _, _) = chain[0];
             let (status_addr, _, _, _) = *chain.last().unwrap();
-            let rtype = unsafe { core::ptr::read_volatile(hdr_addr as *const u32) };
-            let sector = unsafe { core::ptr::read_volatile((hdr_addr + 8) as *const u64) };
+            let rtype = read_volatile_u32(hdr_addr as usize);
+            let sector = read_volatile_u64((hdr_addr + 8) as usize);
             let mut written: u32 = 1;
             let mut status = req_status::OK;
             if let Some(fail) = self.fail_status.take() {
@@ -697,13 +692,11 @@ mod tests {
                             if end > self.backing.len() {
                                 status = req_status::IOERR;
                             } else {
-                                unsafe {
-                                    core::ptr::copy_nonoverlapping(
-                                        self.backing.as_ptr().add(start),
-                                        data_addr as *mut u8,
-                                        data_len as usize,
-                                    );
-                                }
+                                copy_nonoverlapping(
+                                    self.backing.as_ptr() as usize + start,
+                                    data_addr as usize,
+                                    data_len as usize,
+                                );
                                 written = data_len + 1;
                             }
                         }
@@ -718,13 +711,11 @@ mod tests {
                             if end > self.backing.len() {
                                 status = req_status::IOERR;
                             } else {
-                                unsafe {
-                                    core::ptr::copy_nonoverlapping(
-                                        data_addr as *const u8,
-                                        self.backing.as_mut_ptr().add(start),
-                                        data_len as usize,
-                                    );
-                                }
+                                copy_nonoverlapping(
+                                    data_addr as usize,
+                                    self.backing.as_mut_ptr() as usize + start,
+                                    data_len as usize,
+                                );
                             }
                         }
                     }
@@ -736,17 +727,13 @@ mod tests {
                     _ => status = req_status::UNSUPP,
                 }
             }
-            unsafe {
-                core::ptr::write_volatile(status_addr as *mut u8, status);
-            }
-            let used_idx = unsafe { Self::guest_u16(self.used_addr + 2) };
+            write_volatile_u8(status_addr as usize, status);
+            let used_idx = Self::guest_u16(self.used_addr + 2);
             let used_slot = (used_idx as usize) % (QUEUE_SIZE as usize);
             let elem_at = self.used_addr + 4 + (used_slot * 8) as u64;
-            unsafe {
-                core::ptr::write_volatile(elem_at as *mut u32, head as u32);
-                core::ptr::write_volatile((elem_at + 4) as *mut u32, written);
-                core::ptr::write_volatile((self.used_addr + 2) as *mut u16, used_idx + 1);
-            }
+            write_volatile_u32(elem_at as usize, head as u32);
+            write_volatile_u32((elem_at + 4) as usize, written);
+            write_volatile_u16((self.used_addr + 2) as usize, used_idx + 1);
         }
     }
 
@@ -755,7 +742,7 @@ mod tests {
     impl Mmio for SimVirtioBlk {
         fn read_u32(&mut self, offset: u32) -> u32 {
             match offset {
-                reg::MAGIC => crate::virtio::VIRTIO_MMIO_MAGIC,
+                reg::MAGIC => rustv_hal::virtio::VIRTIO_MMIO_MAGIC,
                 reg::VERSION => {
                     if self.legacy {
                         1

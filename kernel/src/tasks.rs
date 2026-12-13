@@ -26,7 +26,8 @@
 //! ## `sscratch` discipline
 //!
 //! While a task runs in U-mode, `sscratch` points at the
-//! per-hart control block [`HartCb`] — **not** at a trap frame:
+//! per-hart control block [`rustv_hal::trap::HartCb`] — **not**
+//! at a trap frame:
 //!
 //! ```text
 //! HartCb { kstack_top, hart_id }
@@ -43,7 +44,7 @@
 //!
 //! ## Context switch
 //!
-//! [`Context`] holds one word: the stack pointer. `switch()`
+//! [`rustv_hal::context::Context`] holds one word: the stack pointer. `switch()`
 //! saves `ra` and `s0`–`s11` (13 words, 104 bytes) on the
 //! current stack, stores `sp` into `from->sp`, loads `sp` from
 //! `to->sp`, restores the 13 words, and `ret`s. It does not
@@ -67,14 +68,18 @@
 //! a trap frame (pre-filled with `sepc` = entry, `regs[2]` =
 //! user sp, `sstatus` = `0x40020` — SPP=U, SPIE=1, SUM=1) sits
 //! directly below a switch frame whose `ra` is the
-//! [`user_entry_stub`] and whose `s11` is the frame pointer.
+//! user-entry stub (see
+//! [`rustv_hal::trap::user_entry_stub_addr`]) and whose `s11`
+//! is the frame pointer.
 //! The first `switch()` to the task pops the switch frame and
 //! `ret`s into the stub, which loads `sepc`/`sstatus`/`sp` (and
 //! `gp`/`tp`, both 0) from the frame and `sret`s into U-mode.
 //!
 //! ## Scheduler access
 //!
-//! The per-hart schedulers are plain `static mut` — no lock.
+//! The per-hart schedulers live in HAL [`StaticCell`]s
+//! (`rustv_hal::cell::StaticCell`) — no lock, and no
+//! `static mut`.
 //! They are only touched with SIE off (trap context, or boot
 //! before interrupts go on) and only from the owning hart, so
 //! no lock is needed and no lock can deadlock in a fault path.
@@ -87,22 +92,14 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use crate::heap::SpinLock;
-use crate::trap::{TrapFrame, TRAP_FRAME_SIZE, USER_ENTRY_SSTATUS};
+use rustv_hal::cell::StaticCell;
+use rustv_hal::context::Context;
+use rustv_hal::heap::SpinLock;
+use rustv_hal::task::KernelStack;
+use rustv_hal::trap::TrapFrame;
 
 /// Number of harts the scheduler is sized for (matches `smp`).
 pub const MAX_HARTS: usize = 8;
-
-/// Size of one task's kernel stack (16 KiB).
-pub const KSTACK_SIZE: usize = 16 * 1024;
-/// Size of the switch frame `switch()` saves/restores:
-/// `ra` + `s0`–`s11` = 13 words.
-pub const SWITCH_FRAME_SIZE: usize = 13 * 8;
-/// Offset of `ra` in the switch frame.
-pub const SWITCH_RA_OFFSET: usize = 0;
-/// Offset of `s11` in the switch frame. On first entry it
-/// carries the trap-frame pointer for the user-entry stub.
-pub const SWITCH_S11_OFFSET: usize = 12 * 8;
 
 /// First userspace pid. Pids 0, 1, 2 are reserved for the
 /// kernel's own tasks (idle, worker-a, worker-b in the old
@@ -149,49 +146,6 @@ pub const MAILBOX_CAP: usize = 8;
 /// Maximum bytes in one mailbox message (old tree's bound).
 pub const MAILBOX_MSG_MAX: usize = 256;
 
-/// Kernel context: the saved stack pointer. The callee-saved
-/// registers live in the switch frame on the stack, not here.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct Context {
-    /// Stack pointer: points at the saved switch frame
-    /// (`[ra, s0..s11]`) at the bottom of the kernel stack.
-    pub sp: usize,
-}
-
-impl Context {
-    pub const fn new(sp: usize) -> Self {
-        Self { sp }
-    }
-}
-
-/// Per-hart control block: what `sscratch` points at while a
-/// task runs on this hart. 24 bytes, `repr(C)`, so the trap
-/// entry can load its fields with fixed offsets (`kstack_top`
-/// at 0, `hart_id` at 8, `scratch1` at 16).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct HartCb {
-    /// Top of the kernel stack the next U-mode trap uses.
-    pub kstack_top: usize,
-    /// This hart's id.
-    pub hart_id: usize,
-    /// Scratch slot: the trap entry parks the interrupted `t1`
-    /// here (the interrupted `t0` is parked in `sscratch`
-    /// itself by the entry's first instruction).
-    pub scratch1: usize,
-}
-
-impl HartCb {
-    pub const fn new(hart_id: usize) -> Self {
-        Self {
-            kstack_top: 0,
-            hart_id,
-            scratch1: 0,
-        }
-    }
-}
-
 /// What a task is doing, as far as the scheduler is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskState {
@@ -213,20 +167,14 @@ pub struct Task {
     pub pid: u32,
     pub name: &'static str,
     pub state: TaskState,
-    /// Kernel stack (owned; freed when the task is reaped after
-    /// exit). 16 KiB, heap-allocated with `new_zeroed` — never
-    /// materialised on the caller's stack (the old tree's
-    /// boot-stack overflow lesson).
-    pub kstack: alloc::boxed::Box<[u8; KSTACK_SIZE]>,
-    /// Top of the kernel stack (`kstack` base + `KSTACK_SIZE`).
+    /// Fabricated kernel stack (owned; freed when the task is
+    /// reaped after exit). Holds the 16 KiB heap box, the saved
+    /// kernel context, and the pre-filled trap frame — see
+    /// `rustv_hal::task::KernelStack`.
+    pub stack: KernelStack,
+    /// Top of the kernel stack (`stack` base + 16 KiB). Kept as
+    /// a plain field because `schedule()`/`exit_to()` read it.
     pub kstack_top: usize,
-    /// Saved kernel context (switch frame pointer).
-    pub ctx: Context,
-    /// Trap frame for this task. Lives at
-    /// `kstack_top - SWITCH_FRAME_SIZE - TRAP_FRAME_SIZE`.
-    /// Pre-filled at creation; also the frame a blocked
-    /// `msg_recv` waits on (see `blocked_frame`).
-    pub trap_frame: *mut TrapFrame,
     /// Memory regions the task may access, as `(start, end)`
     /// pairs (start inclusive, end exclusive). Syscall buffers
     /// must lie entirely inside one region.
@@ -247,11 +195,6 @@ pub struct Task {
     /// Generation)` entries, attached at spawn (table defaults
     /// + spawn caps + pending grants) and by the seat's grants.
     pub handles: [Option<crate::handles::HandleEntry>; crate::handles::MAX_HANDLES],
-    /// The trap frame of a blocked `msg_recv` call. When a
-    /// sender unblocks this task, the receiver completes its
-    /// own `recv` from the mailbox on resume — the sender never
-    /// writes this frame.
-    pub blocked_frame: *mut TrapFrame,
     /// Open files: fds 0/1/2 are the standard streams (never
     /// held here — they are the UART and the fd table only
     /// starts at 3); a file opened by `open()` occupies the
@@ -261,10 +204,20 @@ pub struct Task {
     pub exit_code: Option<i32>,
 }
 
-// A task's raw frame pointers are only dereferenced by the
-// owning hart with SIE off (trap context). The task itself is
-// moved between the scheduler's lists on that hart only.
-unsafe impl Send for Task {}
+// `Task` is `Send` automatically: every field is `Send` (the
+// fabricated `KernelStack` is a heap box + plain words, the
+// handles/fds/mailbox are plain data) — the old `*mut
+// TrapFrame` `blocked_frame` was the one field that was not,
+// and it is gone (it was write-only: written when a task
+// blocked in `msg_recv` and cleared on wake, but never read
+// anywhere — the receiver completes its own `recv` from the
+// mailbox on resume, so no saved frame was ever needed). This
+// assert pins the auto-`Send`: if a field ever stops being
+// `Send`, the build fails here instead of silently losing it.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<Task>();
+};
 
 impl Task {
     /// Create a user task with a fabricated kernel stack: a
@@ -272,7 +225,9 @@ impl Task {
     /// the user-entry stub and whose `s11` is the frame pointer.
     /// `stub` is the address of `user_entry_stub` (0 on the
     /// host, where the stub does not exist and is never called).
-    /// `regions` are the task's mapped memory ranges.
+    /// `regions` are the task's mapped memory ranges. The stack
+    /// fabrication itself lives in the HAL
+    /// (`rustv_hal::task::fabricate_user_stack`).
     pub fn new_for_user(
         pid: u32,
         name: &'static str,
@@ -281,44 +236,18 @@ impl Task {
         stub: usize,
         regions: Vec<(usize, usize)>,
     ) -> Self {
-        // Zeroed heap allocation: a 16 KiB stack must never be
-        // built on the caller's stack.
-        let kstack: alloc::boxed::Box<[u8; KSTACK_SIZE]> =
-            unsafe { alloc::boxed::Box::new_zeroed().assume_init() };
-        let base = kstack.as_ptr() as usize;
-        let top = base + KSTACK_SIZE;
-        let frame_ptr = top - SWITCH_FRAME_SIZE - TRAP_FRAME_SIZE;
-        let switch_ptr = top - SWITCH_FRAME_SIZE;
-        // Pre-fill the trap frame: entry point, user stack,
-        // sstatus SPP=U/SPIE=1/SUM=1; everything else zero
-        // (notably gp/tp = 0 — the programs use neither).
-        // SAFETY: `frame_ptr` is inside the freshly allocated
-        // stack, 288-byte aligned to the frame layout, and the
-        // stack is owned by this task.
-        unsafe {
-            let frame = &mut *(frame_ptr as *mut TrapFrame);
-            frame.sepc = entry;
-            frame.regs[2] = user_sp;
-            frame.sstatus = USER_ENTRY_SSTATUS;
-            // Fabricate the switch frame: ra = stub, s0..s10 = 0,
-            // s11 = the trap-frame pointer.
-            let sw = switch_ptr as *mut usize;
-            sw.add(SWITCH_RA_OFFSET / 8).write(stub);
-            sw.add(SWITCH_S11_OFFSET / 8).write(frame_ptr);
-        }
+        let stack = rustv_hal::task::fabricate_user_stack(entry, user_sp, stub);
+        let kstack_top = stack.kstack_top();
         Self {
             pid,
             name,
             state: TaskState::Ready,
-            kstack,
-            kstack_top: top,
-            ctx: Context::new(switch_ptr),
-            trap_frame: frame_ptr as *mut TrapFrame,
+            stack,
+            kstack_top,
             regions,
             dying: false,
             mailbox: VecDeque::new(),
             handles: [None; crate::handles::MAX_HANDLES],
-            blocked_frame: core::ptr::null_mut(),
             fds: [None; MAX_FDS],
             exit_code: None,
         }
@@ -377,7 +306,7 @@ impl Scheduler {
             current: None,
             next_pid: FIRST_USER_PID,
             last_scheduled: 0,
-            idle_ctx: Context::new(0),
+            idle_ctx: Context::zero(),
             dead: Vec::new(),
         }
     }
@@ -491,7 +420,7 @@ impl Scheduler {
     /// nothing in between.
     pub fn ctx_ptr(&mut self, pid: u32) -> *mut Context {
         match self.task_mut(pid) {
-            Some(t) => &mut t.ctx as *mut Context,
+            Some(t) => t.stack.context() as *mut Context,
             None => core::ptr::null_mut(),
         }
     }
@@ -499,7 +428,7 @@ impl Scheduler {
     /// Raw pointer to the trap frame of `pid`.
     pub fn frame_ptr(&self, pid: u32) -> *mut TrapFrame {
         match self.task(pid) {
-            Some(t) => t.trap_frame,
+            Some(t) => t.stack.trap_frame_ref() as *const TrapFrame as *mut TrapFrame,
             None => core::ptr::null_mut(),
         }
     }
@@ -511,18 +440,21 @@ impl Default for Scheduler {
     }
 }
 
-/// The per-hart schedulers. Plain `static mut`, no lock: only
-/// touched with SIE off, only from the owning hart.
-static mut SCHEDULERS: [Scheduler; MAX_HARTS] = [const { Scheduler::new() }; MAX_HARTS];
-
-/// The per-hart control blocks (`sscratch` targets).
-static mut HART_CB: [HartCb; MAX_HARTS] = [HartCb::new(0); MAX_HARTS];
+/// The per-hart schedulers, behind HAL [`StaticCell`]s: no
+/// lock, and no `static mut` — only touched with SIE off, only
+/// from the owning hart (see `rustv_hal::cell` for the
+/// contract). The `Scheduler` type itself stays in the kernel:
+/// it contains kernel types (`Task`, `QueuedMsg`, handles, fs
+/// state) that cannot move to the HAL; only the cell primitive
+/// moved.
+static SCHEDULERS: [StaticCell<Scheduler>; MAX_HARTS] =
+    [const { StaticCell::new(Scheduler::new()) }; MAX_HARTS];
 
 /// The scheduler for `hart`. Call only with SIE off, from the
 /// owning hart.
 pub fn scheduler(hart: usize) -> &'static mut Scheduler {
     debug_assert!(hart < MAX_HARTS);
-    unsafe { &mut SCHEDULERS[hart] }
+    SCHEDULERS[hart].get_mut()
 }
 
 // ---------------------------------------------------------------------
@@ -751,9 +683,11 @@ pub fn balance_hart(preferred: usize) -> usize {
     pick_spawn_hart(preferred, mask, &counts)
 }
 
-/// Address of hart `hart`'s control block.
+/// Address of hart `hart`'s control block. The blocks
+/// themselves are HAL-owned now (`rustv_hal::trap::HART_CB`);
+/// this is a thin delegate so existing call sites keep working.
 pub fn hart_cb_addr(hart: usize) -> usize {
-    core::ptr::addr_of!(HART_CB) as usize + hart * core::mem::size_of::<HartCb>()
+    rustv_hal::trap::hart_cb_addr(hart)
 }
 
 /// Initialise hart `hart`'s control block (boot, before any
@@ -762,8 +696,7 @@ pub fn hart_cb_addr(hart: usize) -> usize {
 /// top before the first U-mode entry, and it only changes there.
 /// Called from `init_stvec`, which runs on every hart.
 pub fn init_hart(hart: usize) {
-    init_hart_cb(hart);
-    set_sscratch(hart);
+    rustv_hal::trap::init_hart(hart);
 }
 
 /// Initialise hart `hart`'s control block (boot, before any
@@ -771,9 +704,7 @@ pub fn init_hart(hart: usize) {
 /// sets it to the target task's stack top before the first
 /// U-mode entry, and it only changes there.
 pub fn init_hart_cb(hart: usize) {
-    unsafe {
-        HART_CB[hart] = HartCb::new(hart);
-    }
+    rustv_hal::trap::init_hart_cb(hart);
 }
 
 /// Point `sscratch` at hart `hart`'s control block. Called by
@@ -781,15 +712,7 @@ pub fn init_hart_cb(hart: usize) {
 /// `switch()`, and by `exit_to` before `enter()`. riscv64 only;
 /// on the host it is a no-op (there is no `sscratch`).
 pub fn set_sscratch(hart: usize) {
-    #[cfg(target_arch = "riscv64")]
-    unsafe {
-        core::arch::asm!(
-            "csrw sscratch, {cb}",
-            cb = in(reg) hart_cb_addr(hart),
-        );
-    }
-    #[cfg(not(target_arch = "riscv64"))]
-    let _ = hart;
+    rustv_hal::trap::set_sscratch(hart);
 }
 
 /// Point `sscratch` at hart `hart`'s control block and set the
@@ -798,96 +721,7 @@ pub fn set_sscratch(hart: usize) {
 /// the trap exit path before `sret` into U-mode). riscv64 only;
 /// on the host it just records the value.
 pub fn set_hart_cb(hart: usize, kstack_top: usize) {
-    unsafe {
-        HART_CB[hart].kstack_top = kstack_top;
-    }
-    set_sscratch(hart);
-}
-
-/// Save the callee-saved registers, switch stacks, restore the
-/// target's callee-saved registers, and return into the target.
-/// `from->sp` is written before `to->sp` is loaded, so the
-/// caller's context is saved even if `from == to` is never a
-/// case the scheduler produces (it always switches between
-/// distinct contexts).
-///
-/// # Safety
-///
-/// `from` and `to` must point at live `Context`s whose stacks
-/// hold valid switch frames (`[ra, s0..s11]`), and the call
-/// must happen with SIE off, from the trap handler, as its last
-/// action. The `to` context must belong to a task (or the idle
-/// loop) on the calling hart.
-#[cfg(target_arch = "riscv64")]
-#[unsafe(naked)]
-pub unsafe extern "C" fn switch(from: *mut Context, to: *const Context) {
-    core::arch::naked_asm!(
-        "addi sp, sp, -104",
-        "sd ra, 0(sp)",
-        "sd s0, 8(sp)",
-        "sd s1, 16(sp)",
-        "sd s2, 24(sp)",
-        "sd s3, 32(sp)",
-        "sd s4, 40(sp)",
-        "sd s5, 48(sp)",
-        "sd s6, 56(sp)",
-        "sd s7, 64(sp)",
-        "sd s8, 72(sp)",
-        "sd s9, 80(sp)",
-        "sd s10, 88(sp)",
-        "sd s11, 96(sp)",
-        "sd sp, 0(a0)",
-        "ld sp, 0(a1)",
-        "ld ra, 0(sp)",
-        "ld s0, 8(sp)",
-        "ld s1, 16(sp)",
-        "ld s2, 24(sp)",
-        "ld s3, 32(sp)",
-        "ld s4, 40(sp)",
-        "ld s5, 48(sp)",
-        "ld s6, 56(sp)",
-        "ld s7, 64(sp)",
-        "ld s8, 72(sp)",
-        "ld s9, 80(sp)",
-        "ld s10, 88(sp)",
-        "ld s11, 96(sp)",
-        "addi sp, sp, 104",
-        "ret",
-    );
-}
-
-/// Load `to`'s context without saving the current one. The
-/// caller never resumes on this stack. Used only when the
-/// current task has exited.
-///
-/// # Safety
-///
-/// `to` must point at a live `Context` whose stack holds a
-/// valid switch frame (`[ra, s0..s11]`), belonging to a task
-/// (or the idle loop) on the calling hart, and the call must
-/// happen with SIE off, from the trap handler's exit path,
-/// after the current task has been moved to the dead list.
-#[cfg(target_arch = "riscv64")]
-#[unsafe(naked)]
-pub unsafe extern "C" fn enter(to: *const Context) -> ! {
-    core::arch::naked_asm!(
-        "ld sp, 0(a0)",
-        "ld ra, 0(sp)",
-        "ld s0, 8(sp)",
-        "ld s1, 16(sp)",
-        "ld s2, 24(sp)",
-        "ld s3, 32(sp)",
-        "ld s4, 40(sp)",
-        "ld s5, 48(sp)",
-        "ld s6, 56(sp)",
-        "ld s7, 64(sp)",
-        "ld s8, 72(sp)",
-        "ld s9, 80(sp)",
-        "ld s10, 88(sp)",
-        "ld s11, 96(sp)",
-        "addi sp, sp, 104",
-        "ret",
-    );
+    rustv_hal::trap::set_hart_cb(hart, kstack_top);
 }
 
 /// The trap handler's last action: reap dead stacks, pick the
@@ -955,7 +789,7 @@ pub fn schedule(hart: usize) {
             let to = s.ctx_ptr(pid);
             let kstack_top = s.task(pid).map(|t| t.kstack_top).unwrap_or(0);
             set_hart_cb(hart, kstack_top);
-            unsafe { switch(from, to) }
+            rustv_hal::context::switch(from, to)
         }
         ScheduleAction::Idle => {
             // No Ready task. When the trap interrupted the idle
@@ -973,7 +807,7 @@ pub fn schedule(hart: usize) {
             let s = scheduler(hart);
             s.current = None;
             let to = &mut s.idle_ctx as *mut Context;
-            unsafe { switch(from, to) }
+            rustv_hal::context::switch(from, to)
         }
     }
 }
@@ -1007,7 +841,7 @@ pub fn exit_to(hart: usize) -> ! {
             let to = s.ctx_ptr(pid);
             let kstack_top = s.task(pid).map(|t| t.kstack_top).unwrap_or(0);
             set_hart_cb(hart, kstack_top);
-            unsafe { enter(to) }
+            rustv_hal::context::enter(to)
         }
         ScheduleAction::Idle => {
             let s = scheduler(hart);
@@ -1016,7 +850,7 @@ pub fn exit_to(hart: usize) -> ! {
             // sscratch must be a valid control-block pointer
             // before the idle context can take a trap.
             set_sscratch(hart);
-            unsafe { enter(to) }
+            rustv_hal::context::enter(to)
         }
     }
 }
@@ -1058,60 +892,12 @@ pub fn yield_current(_hart: usize) {
     panic!("yield_current() has no meaning on the host (no second context)");
 }
 
-// Layout asserts: the switch frame and the control block are
-// fixed by the assembly above and by the trap entry.
-const _: () = assert!(SWITCH_FRAME_SIZE == 13 * 8);
-const _: () = assert!(SWITCH_S11_OFFSET == 12 * 8);
-const _: () = assert!(core::mem::size_of::<Context>() == 8);
-const _: () = assert!(core::mem::size_of::<HartCb>() == 24);
-const _: () = assert!(core::mem::offset_of!(HartCb, kstack_top) == 0);
-const _: () = assert!(core::mem::offset_of!(HartCb, hart_id) == 8);
-const _: () = assert!(core::mem::offset_of!(HartCb, scratch1) == 16);
-const _: () = assert!(KSTACK_SIZE == 16 * 1024);
-const _: () = assert!(TRAP_FRAME_SIZE == 288);
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn test_task(pid: u32) -> Task {
         Task::new_for_user(pid, "test", 0x8300_0000, 0x833f_fff0, 0, Vec::new())
-    }
-
-    #[test]
-    fn switch_frame_layout_is_fixed() {
-        assert_eq!(SWITCH_FRAME_SIZE, 104);
-        assert_eq!(SWITCH_RA_OFFSET, 0);
-        assert_eq!(SWITCH_S11_OFFSET, 96);
-        assert_eq!(core::mem::size_of::<Context>(), 8);
-        assert_eq!(core::mem::size_of::<HartCb>(), 24);
-        assert_eq!(core::mem::offset_of!(HartCb, scratch1), 16);
-    }
-
-    #[test]
-    fn new_user_task_fabricates_entry_frame() {
-        let t = test_task(3);
-        assert_eq!(t.pid, 3);
-        assert_eq!(t.state, TaskState::Ready);
-        assert_eq!(t.kstack_top, t.kstack.as_ptr() as usize + KSTACK_SIZE);
-        // Switch frame at top - 104; its ra is the stub (0 on
-        // the host) and its s11 is the trap-frame pointer.
-        let sw = (t.kstack_top - SWITCH_FRAME_SIZE) as *const usize;
-        unsafe {
-            assert_eq!(*sw.add(SWITCH_RA_OFFSET / 8), 0);
-            assert_eq!(
-                *sw.add(SWITCH_S11_OFFSET / 8),
-                t.kstack_top - SWITCH_FRAME_SIZE - TRAP_FRAME_SIZE
-            );
-            assert_eq!(t.ctx.sp, t.kstack_top - SWITCH_FRAME_SIZE);
-            // The trap frame below it is pre-filled.
-            let f = &*(t.trap_frame as *const TrapFrame);
-            assert_eq!(f.sepc, 0x8300_0000);
-            assert_eq!(f.regs[2], 0x833f_fff0);
-            assert_eq!(f.sstatus, USER_ENTRY_SSTATUS);
-            assert_eq!(f.regs[4], 0, "tp starts at 0");
-            assert_eq!(t.trap_frame as usize, t.kstack_top - SWITCH_FRAME_SIZE - TRAP_FRAME_SIZE);
-        }
     }
 
     #[test]

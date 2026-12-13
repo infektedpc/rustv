@@ -17,7 +17,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_arch = "riscv64")]
-use crate::sbi;
+use rustv_hal::sbi;
 
 /// Maximum hart id this kernel brings up (0..MAX_HARTS).
 pub const MAX_HARTS: usize = 8;

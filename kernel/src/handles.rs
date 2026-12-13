@@ -48,7 +48,7 @@ extern crate alloc;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::heap::SpinLock;
+use rustv_hal::heap::SpinLock;
 
 /// Maximum handles per task. Five programs, three objects —
 /// eight leaves room for a service that holds a derived

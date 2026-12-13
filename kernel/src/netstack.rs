@@ -18,12 +18,12 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::heap::SpinLock;
 use crate::net::{VirtioNetDevice, RX_BUF_LEN};
 use crate::stack::{fmt_ip, NetStack, NetStatus};
 use crate::syscall::ENODEV;
 use crate::timer;
-use crate::virtio::{Mmio, PhysMmio};
+use rustv_hal::heap::SpinLock;
+use rustv_hal::virtio::{Mmio, PhysMmio};
 
 /// The device + the stack, together behind one lock.
 pub struct NetSubsystem<M: Mmio> {
