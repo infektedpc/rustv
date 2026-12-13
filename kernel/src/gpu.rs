@@ -119,8 +119,6 @@ pub const FALLBACK_WIDTH: u32 = 1024;
 pub const FALLBACK_HEIGHT: u32 = 768;
 /// The framebuffer size cap in bytes (4 MiB).
 pub const MAX_FB_BYTES: usize = 4 * 1024 * 1024;
-/// The largest blit, in pixels (a full 1024×768 display).
-pub const FB_BLIT_MAX_PIXELS: u64 = 1024 * 768;
 
 /// Descriptors in the one queue (far more than the
 /// single-flight driver uses — 2 per command).
@@ -334,6 +332,20 @@ impl<M: Mmio> VirtioGpu<M> {
         self.height
     }
 
+    /// The largest blit, in pixels, for this display: the whole
+    /// screen (`width * height`, from GET_DISPLAY_INFO —
+    /// 1,024,000 on a 1280×800 display, 786,432 on the 1024×768
+    /// fallback). The old form was a magic `1024 * 768`
+    /// constant, which rejected a full-screen blit on a bigger
+    /// display with `-EINVAL` (the M5 diagnosis's latent bug).
+    /// The bounds check in [`VirtioGpu::blit`] already implies
+    /// `w * h <= width * height` for any on-screen rect, so
+    /// this is the explicit form of the same bound, kept as a
+    /// named check rather than re-derived inline at every site.
+    pub fn blit_max_pixels(&self) -> u64 {
+        self.width as u64 * self.height as u64
+    }
+
     /// The framebuffer, as bytes (B8G8R8X8, row-major).
     pub fn framebuffer(&self) -> &[u8] {
         self.fb
@@ -506,7 +518,7 @@ impl<M: Mmio> VirtioGpu<M> {
         {
             return Err(GpuError::OutOfRange);
         }
-        if (w as u64) * (h as u64) > FB_BLIT_MAX_PIXELS {
+        if (w as u64) * (h as u64) > self.blit_max_pixels() {
             return Err(GpuError::OutOfRange);
         }
         if pixels.len() != (w as usize) * (h as usize) * BYTES_PER_PIXEL {
@@ -876,6 +888,111 @@ mod tests {
         assert_eq!(gpu.blit(0, 768, 1, 1, &px), Err(GpuError::OutOfRange));
         assert_eq!(gpu.blit(0, 0, 1, 1, &px), Err(GpuError::OutOfRange));
         assert_eq!(gpu.blit(0, 0, 0, 1, &[]), Err(GpuError::OutOfRange));
+    }
+
+    /// M7: the blit cap follows the display the device
+    /// reported, not a magic 1024×768 — a full-screen blit at
+    /// the reported size must pass, and an over-size blit must
+    /// still fail cleanly.
+    #[test]
+    fn blit_max_pixels_follows_the_reported_display_size() {
+        let gpu = VirtioGpu::new(SimVirtioGpu::new()).expect("sim gpu brings up");
+        assert_eq!(gpu.blit_max_pixels(), 1024 * 768);
+        let mut sim = SimVirtioGpu::new();
+        sim.display_w = 1280;
+        sim.display_h = 800;
+        let gpu = VirtioGpu::new(sim).expect("sim gpu brings up");
+        assert_eq!((gpu.width(), gpu.height()), (1280, 800));
+        assert_eq!(gpu.blit_max_pixels(), 1280 * 800);
+        assert_eq!(gpu.framebuffer().len(), 1280 * 800 * 4);
+        let mut sim = SimVirtioGpu::new();
+        sim.display_w = 800;
+        sim.display_h = 600;
+        let gpu = VirtioGpu::new(sim).expect("sim gpu brings up");
+        assert_eq!(gpu.blit_max_pixels(), 800 * 600);
+    }
+
+    #[test]
+    fn blit_full_screen_at_1280x800_passes() {
+        let mut sim = SimVirtioGpu::new();
+        sim.display_w = 1280;
+        sim.display_h = 800;
+        let mut gpu = VirtioGpu::new(sim).expect("sim gpu brings up");
+        // A full 1280×800 frame: 1,024,000 px, 4,096,000 bytes —
+        // the old 1024×768 cap rejected this with -EINVAL.
+        let px = alloc::vec![0xABu8; 1280 * 800 * 4];
+        gpu.blit(0, 0, 1280, 800, &px).unwrap();
+        let fb = gpu.framebuffer();
+        assert_eq!(fb.len(), 1280 * 800 * 4);
+        assert_eq!(&fb[0..4], &[0xAB, 0xAB, 0xAB, 0xAB]);
+        assert_eq!(&fb[fb.len() - 4..], &[0xAB, 0xAB, 0xAB, 0xAB]);
+        assert!(gpu
+            .mmio_mut()
+            .commands_seen
+            .contains(&cmd::TRANSFER_TO_HOST_2D));
+        assert!(gpu.mmio_mut().commands_seen.contains(&cmd::RESOURCE_FLUSH));
+    }
+
+    #[test]
+    fn blit_full_screen_1024x768_on_1280x800_passes() {
+        // The compositor's actual first frame (its staging is a
+        // fixed 1024×768) on the bigger display: top-left, the
+        // rest of the screen stays black.
+        let mut sim = SimVirtioGpu::new();
+        sim.display_w = 1280;
+        sim.display_h = 800;
+        let mut gpu = VirtioGpu::new(sim).expect("sim gpu brings up");
+        let px = alloc::vec![0x11u8; 1024 * 768 * 4];
+        gpu.blit(0, 0, 1024, 768, &px).unwrap();
+        let fb = gpu.framebuffer();
+        assert_eq!(&fb[0..4], &[0x11, 0x11, 0x11, 0x11]);
+        // Just past the blit's right edge (x=1024, y=0): black.
+        assert_eq!(&fb[1024 * 4..1024 * 4 + 4], &[0, 0, 0, 0]);
+        // Just past the blit's bottom edge (y=768, x=0): black.
+        assert_eq!(&fb[768 * 1280 * 4..768 * 1280 * 4 + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn blit_over_the_display_size_still_fails() {
+        let mut sim = SimVirtioGpu::new();
+        sim.display_w = 1280;
+        sim.display_h = 800;
+        let mut gpu = VirtioGpu::new(sim).expect("sim gpu brings up");
+        let px = alloc::vec![0u8; 1281 * 800 * 4];
+        assert_eq!(
+            gpu.blit(0, 0, 1281, 800, &px),
+            Err(GpuError::OutOfRange)
+        );
+        // Exactly the cap's pixel count, but hanging off the
+        // right edge: still out of range.
+        let px = alloc::vec![0u8; 1280 * 800 * 4];
+        assert_eq!(
+            gpu.blit(1, 0, 1280, 800, &px),
+            Err(GpuError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn blit_at_terminal_geometry_places_pixels() {
+        // The terminal's surface rect (640, 60, 256×256) blitted
+        // into the framebuffer: the pixels land at the right
+        // offset and nothing leaks outside the rect.
+        let mut gpu = VirtioGpu::new(SimVirtioGpu::new()).expect("sim gpu brings up");
+        let mut px = alloc::vec![0u8; 256 * 256 * 4];
+        px[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        let last = 256 * 256 * 4 - 4;
+        px[last..].copy_from_slice(&[0x55, 0x66, 0x77, 0x88]);
+        gpu.blit(640, 60, 256, 256, &px).unwrap();
+        let fb = gpu.framebuffer();
+        let stride = 1024 * 4;
+        let off = 60 * stride + 640 * 4;
+        assert_eq!(&fb[off..off + 4], &[0x11, 0x22, 0x33, 0x44]);
+        let last_off = (60 + 255) * stride + (640 + 255) * 4;
+        assert_eq!(&fb[last_off..last_off + 4], &[0x55, 0x66, 0x77, 0x88]);
+        // Just left of the rect (x=639, y=60): black.
+        assert_eq!(&fb[60 * stride + 639 * 4..60 * stride + 639 * 4 + 4], &[0, 0, 0, 0]);
+        // Just above the rect (x=640, y=59): black.
+        assert_eq!(&fb[59 * stride + 640 * 4..59 * stride + 640 * 4 + 4], &[0, 0, 0, 0]);
     }
 
     #[test]

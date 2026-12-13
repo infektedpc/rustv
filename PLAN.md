@@ -447,6 +447,284 @@ not re-litigate them; design them out.
   (`HeapInner` + manual `Send`/`Sync`, single-threaded
   userspace) — the static lands in `.bss` (`B` binding at
   `0x8501f0b0`, RW segment present) and init runs.
+- NOTE (2026-12-09, found while writing M7's PLAN): the M6
+  section above records the M6 ELF as 20,785,056 B, SHA
+  `0c0671a3…`; the M6 builder's own verification (2026-12-08
+  17:52) said 20,791,064 B, SHA
+  `fed86f2d7ce1258ec93007998e459a8045f38b6af6e06060b8cd2af95a213a9b`.
+  The PLAN number looks like a pre-final-rebuild value (the
+  ordering-bug fix rebuilt the kernel after the section was
+  written). The verified `fed86f2d…` is the one to trust.
+
+### M7 — Display surface pipeline — DONE, gated 2026-12-09 ~07:30 MST
+
+- Blit cap derived from the reported display size; terminal
+  relay end-to-end (kernel side); first frame on a fresh boot.
+- Depends on: M6 (spawn-table derived handles — the
+  compositor holds GPU READ|WRITE from spawn, so the first
+  frame never waits on the seat).
+- Delivered:
+  - `gpu.rs`: the magic `FB_BLIT_MAX_PIXELS = 1024 * 768`
+    constant is gone. `VirtioGpu::blit_max_pixels()` returns
+    `width * height` from GET_DISPLAY_INFO (1,024,000 on a
+    1280×800 display, 786,432 on the 1024×768 fallback), and
+    `blit()` checks against it. The old cap rejected a full
+    1280×800 blit with `-EINVAL` (the M5 diagnosis's latent
+    bug); the bounds check already implies `w*h <= W*H` for
+    any on-screen rect, so the cap is the explicit form of
+    the same bound.
+  - `devices.rs`: `blit_max_pixels()` for the layers that
+    pre-check the cap before consulting the GPU — the live
+    GPU's size when one is up, else the 1024×768 fallback.
+  - `surfaces.rs` + `syscall.rs` (`do_fb_blit`): the
+    pre-checks use `devices::blit_max_pixels()`.
+  - `surfaces.rs`: a `#[cfg(test)]` seam
+    `set_takeover_for_test` (no GPU is ever brought up in a
+    host test, so the real `fb_takeover` always answers
+    `-ENOSYS` there) plus the relay test (below).
+- Terminal path, verified in code (old tree, read-only —
+  the compositor/terminal ELFs are embedded from it, and
+  the old tree is off-limits): sh writes → `TerminalBackend`
+  intercepts fd 1/2 into `TermScreen` → `render` into the
+  256×256 pixel buffer → `surface_submit` (reusing the id)
+  → kernel surface pool → compositor probes ids 1..=8 with
+  zero-length `surface_read` (safe: `buffer_ok(ptr, 0)` is
+  always true, and the kernel returns the total size without
+  copying) → full read into `SCRATCH_LEN` (exactly
+  32 + 256×256×4, so the terminal surface fits) →
+  `draw_client_surface` into the staging framebuffer clipped
+  to damage → `copy_rect_bytes` (0 when the damage is too
+  big for the scratch — the caller then blits the whole
+  screen from the staging bytes) → `fb_blit` → GPU
+  framebuffer. One timing fact: the compositor's FIRST frame
+  uses `frame()` (no client surfaces), so the terminal window
+  appears on the SECOND frame, once the loop's probe pass has
+  noted it. The sh → screen leg and the compositor's draw leg
+  are pinned by the old tree's own tests (`rustv-terminal`'s
+  `end_to_end_shell_in_terminal_via_keyboard_events`,
+  `rustv-compositor`'s frame tests); the kernel legs are
+  pinned here.
+- Gate results: `cargo test --lib` 168/168 (kernel 149,
+  init 6, initctl 2, proto 6, rt 4, seat 1) — 7 new: the
+  cap follows the reported size (1024×768 → 786,432,
+  1280×800 → 1,024,000, 800×600 → 480,000); a full-screen
+  1280×800 blit passes with pixels at both corners and
+  TRANSFER+FLUSH seen; the compositor's 1024×768 first
+  frame passes on a 1280×800 display with the rest of the
+  screen black; over-size blits still fail (`1281×800`,
+  and `1280×800` at x=1 — cap-equal but off-screen);
+  a 256×256 blit at the terminal geometry (640, 60) lands
+  its pixels at the right framebuffer offset with nothing
+  leaking outside; the terminal relay test (submit as pid 7
+  at (640, 60, z 2), probe + read as pid 6, header geometry
+  + owner + every pixel byte-identical, re-submit updates
+  the next read); the `devices` fallback cap is 786,432
+  with no GPU. `cargo build --target
+  riscv64gc-unknown-none-elf` clean, zero warnings;
+  `cargo clippy` clean (host lib + target lib). Versioned
+  ELF: `builds/rustv-fresh-kernel-m7`, 20,796,536 B, SHA256
+  `54a6a9f96fc09c08189e92a9f6d444ddf41199e29fffeed6d5f9e64045231f70`,
+  entry `0x80200000`.
+- Sandbox boot (rv64-emu CLI, `-smp 4`, `--disk`, 50M steps,
+  logs `~/workspace/m7-boot.log` + `~/workspace/m7-boot3.log`):
+  GPU 1024×768, disk mounted + self-test OK, all five
+  manifest services running (`initctl status`: restarts 0),
+  `help`/`ls`/`uptime` answer, tick lines to 200 (2 s),
+  zero `riscv: FAULT` lines, zero compositor deaths, no
+  `ra == sepc`. The 15M-budget run (`m7-boot2.log`) stalled
+  after the blk line — not a kernel fault: 15M steps is
+  simply too small a budget for this emulator at ~250k
+  instr/s under load (the first 50M run executed ~30M in
+  120 s wall); the 50M runs boot fine.
+- What the sandbox CANNOT prove (stated plainly): the
+  emulator has no display and no memory-peek/dump option
+  (`rv64-emu --help` lists none), so framebuffer contents
+  are proven only by host tests against the simulated GPU's
+  framebuffer bytes — no frame was ever seen on a screen
+  here. The real visible proof (frames on QEMU's GTK window,
+  terminal text rendering) is owed on Joel's box. The M5
+  secondary-hart timer/IPI issue is still unresolved on
+  real QEMU (diag1 boot owed): on real QEMU, services placed
+  on secondary harts may not run, which would black-screen
+  the on-box boot the same way M5 did — do not claim the
+  display is proven until Joel's on-box boot says so.
+- Known gap, out of scope (needs a compositor change in
+  the off-limits old tree): the compositor renders a fixed
+  1024×768 staging frame — on a 1280×800 display its first
+  frame lands top-left and the rest stays black. The kernel
+  no longer blocks a full-size blit, but nothing tells the
+  compositor the real display size yet (a display-geometry
+  syscall would be the kernel half of that). Next step
+  after the on-box check.
+- MISTAKE, owned: M7's first `scripts/build-ordered.sh`
+  run used the script's stale default name
+  (`rustv-fresh-kernel-m6`) and OVERWROTE the frozen M6
+  copy with the M7 binary. The mislabelled file was deleted
+  (identical bytes survive at the m7 path); the M6 binary
+  is lost from the workspace — its source survives on
+  GitHub at head `1eb27a63`, and Joel may still hold a
+  downloaded copy. The script's default is now m7, with a
+  header warning to update it every milestone or pass the
+  name explicitly.
+
+### M8 — Networking, first slice — DONE, gated 2026-12-10 ~23:20 MST
+
+- Ethernet + ARP + DHCP + ICMP echo, kernel-side, tick-driven.
+  A `net` service answers `ping <ip>` / `status` over its
+  mailbox; init forwards `net <cmd>` text to it.
+- Depends on: M4 (virtio-net probe/MAC/queues), M6 (names,
+  manifest, init forwarding shape).
+- Delivered:
+  - `kernel/src/stack.rs` (new): Ethernet/ARP/DHCP/ICMP
+    codecs, ARP cache (8 entries, 60 s expiry, learns the
+    sender MAC from ANY received frame — a genuine stack gap
+    the tests caught: an ICMP reply to a host never ARPed
+    for had nowhere to go), DHCP state machine (Discover /
+    Offer / Request / Ack, broadcast flag `0x8000`, retries
+    every 200 ticks forever, NAK restarts discovery with a
+    new xid), ping tracker (one in flight, id `0x5256`,
+    ARP wait 2 s → `-EHOSTUNREACH`, reply timeout →
+    `-ETIMEDOUT`), `NetStatus` (28 bytes, `repr(C)`).
+    UDP checksum computed properly (a computed 0 is sent
+    as `0xffff`); IPv4 header checksum verified on receipt;
+    fragments dropped; ICMP echo requests to our IP are
+    answered. DHCP replies are accepted regardless of
+    destination IP when addressed to UDP port 68 (a server
+    may unicast the Offer/Ack to the address it is offering);
+    the xid match is the real filter. No routing table in
+    M8: a ping target must be on-link or it is
+    `-ENETUNREACH`. No lease renewal in M8 (next step).
+  - `kernel/src/net.rs`: `transmit()` + `poll_rx()` on
+    `VirtioNetDevice` (4 round-robin 2048-byte TX buffers,
+    never spins waiting for the device — a fifth frame
+    while all four are in flight is dropped, DHCP retry
+    covers it; 8 posted 2048-byte RX buffers, re-posted
+    immediately on completion). Sim extended with queue
+    modeling (legacy PFN truncation handled with the blk
+    sim's `set_legacy_block` pattern; modern mode derives
+    rings from the 64-bit address registers).
+  - `kernel/src/netstack.rs` (new): `NetSubsystem<M>`
+    (device + stack behind ONE lock — no lock order to get
+    wrong; lock taken once per call, never re-entered,
+    never held across a print), `NETSTACK` static,
+    `install()`, `poll_tick(hart)` (hart 0 only; the DHCP
+    lease line prints after the lock drops).
+  - `kernel/src/syscall.rs`: `SYS_NET_STATUS = 1021`,
+    `SYS_NET_PING = 1022`, `SYS_NET_PING_POLL = 1023`
+    (non-blocking, the established style — `input_poll`,
+    `msg_try_recv`); `do_net_status` validates the
+    caller's 28-byte buffer with `buffer_ok` and copies the
+    struct (the `do_task_list` pattern). New errnos
+    (Linux numbers): `ENODEV = 19`, `EADDRNOTAVAIL = 99`,
+    `ENETUNREACH = 101`, `ETIMEDOUT = 110`,
+    `EHOSTUNREACH = 113`.
+  - `userspace/proto`: the three `SYS_NET_*` consts, the
+    new errnos, `NetStatus` (28 bytes, `repr(C)`, layout
+    pinned by a host test) + `fmt_ip_into` (dependency-free
+    dotted-quad into a caller buffer).
+  - `userspace/rt`: `net_status`, `net_ping`,
+    `net_ping_poll` wrappers.
+  - `userspace/net` (new crate `rustv-net`, binary `net`,
+    compact slot `0x82e00000`): registers name `net`, sends
+    `ready net` to init, serves `ping <ip>` (start + poll
+    loop with yield, prints `net: reply from <ip>:
+    time=<rtt> ms` or the failure in words) and `status`
+    (MAC, lease or "no lease yet", gateway, DNS). Never
+    panics on malformed input; `-ENODEV` (no device) is a
+    state, not a crash — the service keeps running (exiting
+    would make init restart it forever under
+    `restart = "always"`).
+  - `userspace/init`: `net <cmd>` forwarding (mirrors
+    `on_initctl_text`, but to the long-lived registered
+    `net` pid — no spawn). From the shell:
+    `msg 3 net ping 10.0.2.2`.
+  - `services.toml`: `[[services]] net`, `exec = "net"`,
+    `restart = "always"`, last in the file (existing pids
+    stable: seat 4, hello 5, net 6, compositor 7, terminal
+    8, sh 9). `kernel/build.rs`: `"net"` added to
+    `PROGRAMS` (now 8). `kernel/src/userspace.rs`:
+    `NET_ELF` + the `net` slot. `scripts/build-ordered.sh`:
+    `-p rustv-net` in step 2, default name now
+    `rustv-fresh-kernel-m8` (header warning kept).
+  - `kernel/src/devices.rs`: the `NET` static is gone —
+    the subsystem owns the device from `init_net` on;
+    `net_mac()` delegates to `netstack::net_mac()`.
+    `kernel/src/timer.rs`: `on_tick` calls
+    `netstack::poll_tick(hart)` after `rearm(hart)` (the
+    hook itself guards hart 0).
+- Bug found by the sandbox boot, fixed before freezing:
+  `ping_error_line` matched the kernel's NEGATIVE errno
+  against the positive proto constants, so every failure
+  printed the bare word "error" (`ping 10.0.2.2: error
+  (errno -19)`); the host test had the same sign wrong.
+  Fixed to match on `-err` (and to carry the `net: `
+  prefix); `on_status` now prints `net: no net device`
+  for `-ENODEV` instead of `net: status failed (errno
+  -19)`. The frozen ELF was rebuilt after the fix.
+- Gate results: `cargo test --lib` 214/214 (kernel 190,
+  proto 7, rt 4, init 6, seat 1, initctl 2, net 4) —
+  35 new test functions written in M8 (stack 19, net
+  driver 7, netstack 4, proto 1, net 4); the M7 gate was
+  168 and the tree had grown past that with the m7-ramfix
+  work before M8 started. `cargo build --target
+  riscv64gc-unknown-none-elf` clean, zero warnings;
+  `cargo clippy --lib` clean, host + target (0 warnings
+  each). `cargo clippy --lib --tests` still shows
+  PRE-EXISTING warnings outside M8's scope (main.rs bin
+  test-build unused imports, dtb.rs `is_multiple_of` ×2,
+  vm.rs test `needless_range_loop` ×3) — the M7 gate was
+  lib-only, and these were left untouched rather than
+  churned. Versioned ELF:
+  `builds/rustv-fresh-kernel-m8`, 22,988,704 B, SHA256
+  `b913b8dad126e320ae7f40a410292b251b48e1666c049b886134da0346af45ea`,
+  entry `0x80200000`. All earlier frozen copies verified
+  untouched after the build (m3 `dc6e29f3…`, m4
+  `56f491f4…`, m5 `ad2da08c…`, m7 `54a6a9f9…`,
+  m7-ramfix `90e9e290…`).
+- Sandbox boots (rv64-emu CLI, `-smp 4`, `--disk`, 50M
+  steps):
+  - `~/workspace/m8-boot.log` (fixed-sleep drip): boots
+    to the `rustv> ` prompt, all six manifest services
+    running (`initctl status`: restarts 0, net pid 6),
+    `help`/`ls`/`uptime` answer, `msg 3 net status` →
+    `net: status failed (errno -19)`, zero `riscv: FAULT`
+    lines, no `ra == sepc`. The drip lost the later
+    keystrokes (the 6th line arrived as `msg 3 net p`
+    and the rest never echoed).
+  - `~/workspace/m8-boot2.log`: killed by a VM/runtime
+    restart mid-boot (36 lines, still starting terminal)
+    — void, not evidence.
+  - `~/workspace/m8-boot3.log` (final, prompt-gated FIFO
+    driver `/tmp/m8-boot3-driver.sh` — one line at a time,
+    next line only after a fresh prompt, because the
+    emulator→guest input queue holds only ~65 bytes and
+    drops the tail of a burst): all six commands answered
+    — `net: ping 10.0.2.2: no net device (errno -19)`,
+    `net: no net device`, `net: bad address '256.1.1.1'`,
+    `net: usage: ping <ip> | status`, `help`, `uptime:
+    640 ms`; zero `riscv: FAULT` lines, no `ra == sepc`;
+    run ended on the step budget, disk SHA unchanged
+    (`8cbf22ef…db965`).
+- What the sandbox CANNOT prove (stated plainly): the
+  emulator has NO virtio-net device at all (its bus
+  carries block, GPU and input only — verified in
+  `rv-devices/src/virtio.rs` + `bus.rs`), so no ARP/DHCP
+  exchange ever happened here. The full DHCP + ping
+  exchange is proven only by host tests against a fake
+  peer driving the real driver + stack end to end
+  (Discover → Offer → Request → Ack → bound, then an
+  ICMP echo round-trip with a 20 ms RTT, in
+  `netstack::tests`). The real proof — a DHCP lease + a
+  ping to the QEMU gateway (10.0.2.2) on Joel's box — is
+  owed on-box. The M5 secondary-hart timer/IPI issue is
+  still unresolved on real QEMU (diag1 boot owed): on
+  real QEMU, services placed on secondary harts may not
+  run, which would black-screen the on-box boot the same
+  way M5 did.
+- DNS (UDP/53) NOT built — recorded as the next step,
+  after the on-box DHCP/ping proof. No lease renewal in
+  M8 (also next). No GitHub push (M7/M8 unpushed; Joel's
+  approval needed).
 
 ## Process
 

@@ -648,6 +648,28 @@ pub fn terminate(pid: u32) -> i64 {
     sys1(proto::SYS_TERMINATE, pid as u64)
 }
 
+/// `net_status(buf)` — fill a 28-byte `NetStatus` (M8). 0, or
+/// a negative errno (`-ENODEV` with no net device).
+pub fn net_status(buf: &mut [u8; 28]) -> i64 {
+    sys1(proto::SYS_NET_STATUS, buf.as_mut_ptr() as u64)
+}
+
+/// `net_ping(ip, timeout_ms)` — start an ICMP echo to `ip`
+/// (big-endian byte order, as in `NetStatus`). 0 when under
+/// way, a negative errno otherwise (no device, no lease,
+/// busy, off-link).
+pub fn net_ping(ip: u32, timeout_ms: u32) -> i64 {
+    sys2(proto::SYS_NET_PING, ip as u64, timeout_ms as u64)
+}
+
+/// `net_ping_poll()` — the ping in flight (M8). `-EAGAIN`
+/// while it runs, the round-trip in ms when the reply
+/// arrived, a negative errno when it failed, `-EINVAL` when
+/// no ping has ever started.
+pub fn net_ping_poll() -> i64 {
+    sys0(proto::SYS_NET_PING_POLL)
+}
+
 /// `input_poll(buf)` — one input event into `buf`, 1 when
 /// delivered, `-EAGAIN` when the queue is empty. Needs a live
 /// INPUT READ handle (M6, R3).

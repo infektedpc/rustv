@@ -66,6 +66,12 @@ pub const SYS_SPAWN_CAPS: u64 = 1017;
 pub const SYS_HANDLE_GRANT: u64 = 1018;
 pub const SYS_SESSION_SWITCH: u64 = 1019;
 pub const SYS_TERMINATE: u64 = 1020;
+/// M8 (net): fill the caller's `NetStatus` (28 bytes).
+pub const SYS_NET_STATUS: u64 = 1021;
+/// M8 (net): start an ICMP echo to an IPv4 address.
+pub const SYS_NET_PING: u64 = 1022;
+/// M8 (net): poll the ping in flight.
+pub const SYS_NET_PING_POLL: u64 = 1023;
 
 /// Errnos the userspace programs check for (Linux numbers,
 /// as the kernel returns them negated).
@@ -77,7 +83,12 @@ pub const ENOMEM: i64 = 12;
 pub const EFAULT: i64 = 14;
 pub const EBUSY: i64 = 16;
 pub const EEXIST: i64 = 17;
+pub const ENODEV: i64 = 19;
 pub const EINVAL: i64 = 22;
+pub const EADDRNOTAVAIL: i64 = 99;
+pub const ENETUNREACH: i64 = 101;
+pub const ETIMEDOUT: i64 = 110;
+pub const EHOSTUNREACH: i64 = 113;
 
 /// Handle objects (mirrored from kernel/src/handles.rs —
 /// the seat grants these, so the numbers must match).
@@ -334,6 +345,80 @@ impl MailboxMsg {
 }
 
 // ---------------------------------------------------------------------
+// The network status block (M8).
+// ---------------------------------------------------------------------
+
+/// The `NetStatus` the kernel fills for `SYS_NET_STATUS`:
+/// the lease and the link, in one 28-byte `repr(C)` block.
+/// Mirrors `kernel/src/stack.rs` — the numbers and the layout
+/// must match, or the userspace read is garbage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct NetStatus {
+    /// `NET_FLAG_*` bits.
+    pub flags: u32,
+    /// This host's IPv4 address (big-endian byte order), 0
+    /// when no lease is held.
+    pub ip: u32,
+    /// The lease's netmask.
+    pub netmask: u32,
+    /// The default gateway.
+    pub gateway: u32,
+    /// The DNS server from the lease (0 when none offered).
+    pub dns: u32,
+    /// This host's MAC address.
+    pub mac: [u8; 6],
+    /// Reserved (zero).
+    pub reserved: [u8; 2],
+}
+
+/// The net device is present.
+pub const NET_FLAG_UP: u32 = 1;
+/// A DHCP lease is held (ip/netmask/gateway are valid).
+pub const NET_FLAG_LEASED: u32 = 2;
+
+/// A `core::fmt::Write` over a byte slice, for formatting
+/// into a fixed buffer without an allocator.
+struct SliceWriter<'a> {
+    buf: &'a mut [u8],
+    n: usize,
+}
+
+impl core::fmt::Write for SliceWriter<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.n + bytes.len() > self.buf.len() {
+            return Err(core::fmt::Error);
+        }
+        self.buf[self.n..self.n + bytes.len()].copy_from_slice(bytes);
+        self.n += bytes.len();
+        Ok(())
+    }
+}
+
+impl NetStatus {
+    /// Write `addr` as a dotted quad into `buf` (a dotted
+    /// quad is at most 15 bytes); returns the bytes written.
+    /// The fields hold the address in big-endian byte order,
+    /// so the bytes print in order.
+    pub fn fmt_ip_into(addr: u32, buf: &mut [u8]) -> usize {
+        let b = addr.to_be_bytes();
+        let mut w = SliceWriter { buf, n: 0 };
+        let _ = core::fmt::write(
+            &mut w,
+            format_args!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]),
+        );
+        w.n
+    }
+
+    /// Write the lease address as a dotted quad into `buf`;
+    /// returns the bytes written.
+    pub fn ip_str_into(&self, buf: &mut [u8]) -> usize {
+        Self::fmt_ip_into(self.ip, buf)
+    }
+}
+
+// ---------------------------------------------------------------------
 // The initctl IPC protocol (postcard over the mailbox).
 // ---------------------------------------------------------------------
 
@@ -417,6 +502,39 @@ mod tests {
         assert_eq!(SYS_HANDLE_GRANT, 1018);
         assert_eq!(SYS_SESSION_SWITCH, 1019);
         assert_eq!(SYS_TERMINATE, 1020);
+        assert_eq!(SYS_NET_STATUS, 1021);
+        assert_eq!(SYS_NET_PING, 1022);
+        assert_eq!(SYS_NET_PING_POLL, 1023);
+    }
+
+    #[test]
+    fn net_status_is_28_bytes_with_the_kernel_layout() {
+        // The kernel fills exactly this block (see
+        // `kernel/src/stack.rs`); the size and the field
+        // offsets are the contract.
+        assert_eq!(core::mem::size_of::<NetStatus>(), 28);
+        let st = NetStatus {
+            flags: NET_FLAG_UP | NET_FLAG_LEASED,
+            ip: 0x0a000201,
+            netmask: 0xffffff00,
+            gateway: 0x0a000202,
+            dns: 0x08080808,
+            mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            reserved: [0; 2],
+        };
+        let mut buf = [0u8; 16];
+        assert_eq!(st.ip_str_into(&mut buf), 8);
+        assert_eq!(&buf[..8], b"10.0.2.1");
+        let n = NetStatus::fmt_ip_into(st.gateway, &mut buf);
+        assert_eq!(&buf[..n], b"10.0.2.2");
+        let n = NetStatus::fmt_ip_into(st.dns, &mut buf);
+        assert_eq!(&buf[..n], b"8.8.8.8");
+        // A short buffer truncates without panicking (the
+        // writer stops at the first piece that does not fit).
+        let mut tiny = [0u8; 4];
+        let n = NetStatus::fmt_ip_into(st.ip, &mut tiny);
+        assert_eq!(n, 4);
+        assert_eq!(&tiny[..n], b"10.0");
     }
 
     #[test]

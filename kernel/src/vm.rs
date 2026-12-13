@@ -2,11 +2,14 @@
 //!
 //! The mapping is minimal and explicit (virtual == physical
 //! everywhere):
-//! - RAM `0x8000_0000..0xC000_0000` as 2 MiB leaves (L1, R/W/X)
+//! - RAM `0x8000_0000..ram_end` as 2 MiB leaves (L1, R/W/X)
 //!   — the kernel image, the stacks, the heap and the DTB all
-//!   live in it. 2 MiB leaves (not one 1 GiB superpage) because
-//!   the userspace address range `0x8300_0000..0x8A00_0000` is
-//!   carved out of it: those 56 L1 entries are left invalid at
+//!   live in it. `ram_end` comes from the DTB's `memory` node
+//!   (see `init`): mapping only real RAM is what stops a
+//!   userspace slot from ever being mapped past the end of the
+//!   machine. 2 MiB leaves (not one 1 GiB superpage) because
+//!   the userspace address range `0x8200_0000..0x8A00_0000` is
+//!   carved out of it: those 64 L1 entries are left invalid at
 //!   boot, and the M3 loader installs 4 KiB user pages under
 //!   them (L0 tables allocated from the kernel heap on first
 //!   use). A 1 GiB superpage could not be partially carved.
@@ -132,15 +135,21 @@ static mut L1_RAM: AlignedTable = AlignedTable([0; 512]);
 
 /// Start of RAM (identity map base).
 pub const RAM_START: usize = 0x8000_0000;
-/// End of RAM (1 GiB).
+/// Largest RAM end this table can describe (1 GiB — one L1
+/// table of 2 MiB leaves covers `0x8000_0000..0xC000_0000`).
+/// A DTB reporting more RAM is clamped to this by the caller;
+/// the fit check runs against the same clamped end.
 pub const RAM_END: usize = 0xC000_0000;
 /// Userspace address range, carved out of the RAM leaves: the
-/// seven program slots (hello 0x83000000, sh 0x84000000, init
-/// 0x85000000, compositor 0x86000000, terminal 0x87000000,
-/// seat 0x88000000, initctl 0x89000000 — M6 adds the last two)
-/// plus their stacks and heaps are contiguous, so the carve-out
-/// is a single range `[0x8300_0000, 0x8A00_0000)`.
-pub const USER_RANGE_START: usize = 0x8300_0000;
+/// five old-tree programs in their fixed 16 MiB slots (hello
+/// 0x83000000, sh 0x84000000, init 0x85000000, compositor
+/// 0x86000000, terminal 0x87000000) plus the two fresh-tree
+/// programs in compact layouts just above the kernel image
+/// (seat 0x82600000, initctl 0x82a00000 — the RAM-fix move:
+/// their old bases 0x88000000/0x89000000 were past the end of
+/// a 128 MiB machine). The carve-out starts at 0x82000000 so
+/// the low slots are inside it; its end is unchanged.
+pub const USER_RANGE_START: usize = 0x8200_0000;
 pub const USER_RANGE_END: usize = 0x8A00_0000;
 
 /// True when `va` is a userspace address (inside the carve-out).
@@ -284,19 +293,23 @@ pub fn root_ppn() -> u64 {
 /// fetch and access goes through the identity map; the boot print
 /// that follows it is the proof the switch worked.
 ///
-/// RAM is mapped as 2 MiB leaves, except the userspace range
-/// `0x8300_0000..0x8A00_0000`, whose L1 entries stay invalid —
-/// the loader installs 4 KiB user pages under them.
-pub fn init() {
+/// `ram_end` is the real end of RAM from the DTB's `memory`
+/// node (clamped to `RAM_END` by the caller): only real RAM
+/// gets 2 MiB leaves. The userspace range
+/// `0x8200_0000..0x8A00_0000` keeps its L1 entries invalid —
+/// the loader installs 4 KiB user pages under them — and any
+/// part of that range past `ram_end` simply stays unmapped.
+pub fn init(ram_end: usize) {
+    let ram_end = ram_end.min(RAM_END);
     unsafe {
         let root = &mut *core::ptr::addr_of_mut!(ROOT_TABLE.0);
         let l1_low = &mut *core::ptr::addr_of_mut!(L1_LOW.0);
         let l1_ram = &mut *core::ptr::addr_of_mut!(L1_RAM.0);
-        // RAM: 2 MiB leaves over 0x8000_0000..0xC000_0000,
+        // RAM: 2 MiB leaves over 0x8000_0000..ram_end,
         // skipping the userspace carve-out.
         root[l2_index(RAM_START)] = pte_ptr(l1_ram as *const Table as usize);
         let mut va = RAM_START;
-        while va < RAM_END {
+        while va < ram_end {
             if !is_user_va(va) {
                 l1_ram[l1_index(va)] = pte_leaf(va, RAM_FLAGS);
             }
@@ -379,14 +392,18 @@ mod tests {
 
     #[test]
     fn user_range_carve_out_indices() {
-        // The carve-out [0x8300_0000, 0x8A00_0000) is L1 entries
-        // 24..80 of the RAM table (2 MiB each, 56 entries).
+        // The carve-out [0x8200_0000, 0x8A00_0000) is L1 entries
+        // 16..80 of the RAM table (2 MiB each, 64 entries).
+        assert_eq!(l1_index(0x8200_0000), 16);
         assert_eq!(l1_index(0x8300_0000), 24);
         assert_eq!(l1_index(0x89ff_ffff), 79);
         assert_eq!(l1_index(0x8a00_0000), 80);
+        assert!(is_user_va(0x8200_0000));
+        assert!(is_user_va(0x8260_0000));
+        assert!(is_user_va(0x82a0_0000));
         assert!(is_user_va(0x8300_0000));
         assert!(is_user_va(0x89ff_f000));
-        assert!(!is_user_va(0x82ff_f000));
+        assert!(!is_user_va(0x81ff_f000));
         assert!(!is_user_va(0x8a00_0000));
         assert!(!is_user_va(0x8000_0000));
     }
@@ -397,6 +414,11 @@ mod tests {
         let mut root = [0u64; 512];
         let mut l1_ram = [0u64; 512];
         root[l2_index(RAM_START)] = pte_ptr(&l1_ram as *const Table as usize);
+        assert_eq!(
+            root[l2_index(RAM_START)],
+            pte_ptr(&l1_ram as *const Table as usize),
+            "root must point at the RAM L1 table"
+        );
         let mut va = RAM_START;
         while va < RAM_END {
             if !is_user_va(va) {
@@ -406,11 +428,41 @@ mod tests {
         }
         assert!(!is_leaf(root[2]));
         for i in 0..512 {
-            if (24..80).contains(&i) {
+            if (16..80).contains(&i) {
                 assert_eq!(l1_ram[i], 0, "L1 entry {i} must stay invalid");
             } else {
                 assert!(is_leaf(l1_ram[i]), "L1 entry {i} must be a leaf");
             }
+        }
+    }
+
+    #[test]
+    fn ram_loop_with_128mib_end_maps_only_real_ram() {
+        // init()'s loop with the DTB's 128 MiB end: leaves for
+        // [0x80000000, 0x82000000) (the kernel image, heap and
+        // stacks), the carve-out invalid, and nothing at all
+        // past 0x88000000 — no PTE may point past RAM end.
+        let ram_end = 0x8800_0000usize;
+        let mut root = [0u64; 512];
+        let mut l1_ram = [0u64; 512];
+        root[l2_index(RAM_START)] = pte_ptr(&l1_ram as *const Table as usize);
+        assert_eq!(
+            root[l2_index(RAM_START)],
+            pte_ptr(&l1_ram as *const Table as usize),
+            "root must point at the RAM L1 table"
+        );
+        let mut va = RAM_START;
+        while va < ram_end {
+            if !is_user_va(va) {
+                l1_ram[l1_index(va)] = pte_leaf(va, RAM_FLAGS);
+            }
+            va += 2 * 1024 * 1024;
+        }
+        for i in 0..16 {
+            assert!(is_leaf(l1_ram[i]), "L1 entry {i} must be a leaf");
+        }
+        for i in 16..512 {
+            assert_eq!(l1_ram[i], 0, "L1 entry {i} must stay invalid");
         }
     }
 

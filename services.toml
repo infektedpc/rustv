@@ -39,3 +39,8 @@ after = ["seat"]
 name = "hello"
 exec = "hello"
 restart = "on-failure"
+
+[[services]]
+name = "net"
+exec = "net"
+restart = "always"

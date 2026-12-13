@@ -41,11 +41,13 @@ pub mod input;
 pub mod ipc;
 pub mod names;
 pub mod net;
+pub mod netstack;
 pub mod partition;
 pub mod plic;
 pub mod rustfs;
 pub mod sbi;
 pub mod smp;
+pub mod stack;
 pub mod surfaces;
 pub mod syscall;
 pub mod tasks;
@@ -119,9 +121,51 @@ pub extern "C" fn rustv_kernel_main(hart_id: usize, dtb_ptr: usize) -> ! {
     // physical: the emulator's DTB sits inside the userspace
     // carve-out, which `vm::init` leaves unmapped, so after
     // Sv39 goes live the blob is unreadable. The bases are
-    // stashed in `devices` for `init_all` below.
+    // stashed in `devices` for `init_all` below; the RAM range
+    // is stashed for the fit check.
     devices::discover_dtb(dtb_ptr);
-    vm::init();
+    // The RAM size comes from the DTB's `memory` node — never
+    // an assumption. M7 hardcoded a 1 GiB machine and died on a
+    // 128 MiB one (the seat's old slot base was the first byte
+    // past RAM); a DTB with no memory node fails here with a
+    // clear line instead of a blind store at spawn time.
+    let (ram_base, ram_size) = match devices::ram_info() {
+        Some((base, size)) => (base, size),
+        None => {
+            println!(
+                "riscv: FATAL: no memory node in DTB; RAM size unknown, cannot lay out userspace"
+            );
+            park();
+        }
+    };
+    // The effective end: the DTB's end, clamped to what one L1
+    // table can describe (`RAM_END`). The fit check and the
+    // page tables both use this same value.
+    let ram_end = ram_base.saturating_add(ram_size).min(vm::RAM_END as u64);
+    println!(
+        "riscv: ram {:#x}..{:#x} ({} MiB)",
+        ram_base,
+        ram_end,
+        ram_end.saturating_sub(ram_base) / (1024 * 1024)
+    );
+    // The fit check runs before any page table or program is
+    // built: every spawn-table footprint must sit inside real
+    // RAM, clear of the kernel image, the DTB blob, and each
+    // other. A layout that does not fit fails here.
+    if let Err(e) = userspace::check_fits(
+        Some((ram_base, ram_size)),
+        ram_end,
+        dtb_ptr,
+        devices::dtb_size(),
+        heap::heap_end(),
+    ) {
+        println!(
+            "riscv: FATAL: userspace layout does not fit: {}",
+            e.describe()
+        );
+        park();
+    }
+    vm::init(ram_end as usize);
     println!("riscv: satp live (Sv39, root {:#x})", vm::root_ppn());
     // SUM before the loader: the copy writes user pages.
     trap::enable_sum();

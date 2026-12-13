@@ -30,6 +30,8 @@ use alloc::vec::Vec;
 use crate::devices;
 use crate::fs;
 use crate::ipc::{self, DeliverErr};
+use crate::netstack;
+use crate::stack::NetStatus;
 use crate::surfaces;
 use crate::tasks::{self, TaskState, MAILBOX_CAP, MAILBOX_MSG_MAX};
 use crate::trap::TrapFrame;
@@ -82,6 +84,12 @@ pub const SYS_SESSION_SWITCH: u64 = 1019;
 /// at the next scheduling point (see `tasks::schedule`).
 /// Only PID 1 and `InitControl` holders may call it.
 pub const SYS_TERMINATE: u64 = 1020;
+/// M8 (net): fill the caller's `NetStatus` (28 bytes).
+pub const SYS_NET_STATUS: u64 = 1021;
+/// M8 (net): start an ICMP echo to an IPv4 address.
+pub const SYS_NET_PING: u64 = 1022;
+/// M8 (net): poll the ping in flight.
+pub const SYS_NET_PING_POLL: u64 = 1023;
 
 /// errno values returned as negative `a0` (old tree's numbers).
 pub const EPERM: i64 = 1;
@@ -102,6 +110,16 @@ pub const EFBIG: i64 = 27;
 pub const ENOSPC: i64 = 28;
 pub const ENOSYS: i64 = 38;
 pub const EIO: i64 = 5;
+/// M8 (net): no such device.
+pub const ENODEV: i64 = 19;
+/// M8 (net): cannot assign the requested address (no lease).
+pub const EADDRNOTAVAIL: i64 = 99;
+/// M8 (net): network is unreachable (off-link target).
+pub const ENETUNREACH: i64 = 101;
+/// M8 (net): connection timed out (ping reply).
+pub const ETIMEDOUT: i64 = 110;
+/// M8 (net): no route to host (ARP resolution failed).
+pub const EHOSTUNREACH: i64 = 113;
 
 /// Maximum bytes one file `read`/`write` call moves. The fs
 /// layer streams from the fd's offset, and the libc loops on
@@ -216,6 +234,9 @@ pub fn handle_ecall(frame: &mut TrapFrame, hart: usize) {
         ),
         SYS_SESSION_SWITCH => do_session_switch(frame, hart),
         SYS_TERMINATE => do_terminate(frame, hart, a0 as u32),
+        SYS_NET_STATUS => do_net_status(frame, hart, a0 as usize),
+        SYS_NET_PING => do_net_ping(frame, a0 as u32, a1 as u32),
+        SYS_NET_PING_POLL => do_net_ping_poll(frame),
         SYS_PING => {
             set_ret(frame, 0);
             advance(frame);
@@ -598,7 +619,9 @@ fn do_fb_takeover(frame: &mut TrapFrame, hart: usize) {
 /// is checked before the pointer is read, so an oversize rect
 /// never dereferences anything; a buffer shorter than `w*h*4`
 /// is `-EINVAL`, a bad pointer `-EFAULT`, a non-compositor
-/// `-EPERM`, no display `-ENOSYS`.
+/// `-EPERM`, no display `-ENOSYS`. The cap is the display's
+/// pixel count (`devices::blit_max_pixels`, M7), not a magic
+/// constant.
 fn do_fb_blit(frame: &mut TrapFrame, hart: usize, buf: usize, len: usize, packed: u64) {
     let (_x, _y, w, h) = surfaces::unpack_blit_rect(packed);
     if w == 0 || h == 0 {
@@ -606,7 +629,7 @@ fn do_fb_blit(frame: &mut TrapFrame, hart: usize, buf: usize, len: usize, packed
         advance(frame);
         return;
     }
-    if (w as u64) * (h as u64) > crate::gpu::FB_BLIT_MAX_PIXELS {
+    if (w as u64) * (h as u64) > crate::devices::blit_max_pixels() {
         set_ret(frame, -EINVAL);
         advance(frame);
         return;
@@ -769,6 +792,63 @@ fn do_task_list(frame: &mut TrapFrame, hart: usize, buf: usize, len: usize) {
     let slice = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
     let n = surfaces::task_list(slice);
     set_ret(frame, n as i64);
+    advance(frame);
+}
+
+/// `net_status(buf)`: fill the caller's `NetStatus` (28
+/// bytes, M8). `-ENODEV` with no net device, `-EFAULT` for a
+/// bad buffer.
+fn do_net_status(frame: &mut TrapFrame, hart: usize, buf: usize) {
+    use core::mem::size_of;
+    let st = match netstack::status() {
+        Ok(s) => s,
+        Err(e) => {
+            set_ret(frame, e);
+            advance(frame);
+            return;
+        }
+    };
+    let ok = {
+        let s = tasks::scheduler(hart);
+        match s.task(current_pid(hart)) {
+            Some(t) => t.buffer_ok(buf, size_of::<NetStatus>()),
+            None => false,
+        }
+    };
+    if !ok {
+        set_ret(frame, -EFAULT);
+        advance(frame);
+        return;
+    }
+    // SAFETY: `buffer_ok` validated [buf, buf+28); SUM is set.
+    let slice =
+        unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, size_of::<NetStatus>()) };
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &st as *const NetStatus as *const u8,
+            size_of::<NetStatus>(),
+        )
+    };
+    slice.copy_from_slice(bytes);
+    set_ret(frame, 0);
+    advance(frame);
+}
+
+/// `net_ping(ip, timeout_ms)`: start an ICMP echo (M8).
+/// Returns 0 when under way, a negative errno otherwise (no
+/// device, no lease, busy, off-link — see
+/// `NetStack::ping_start`).
+fn do_net_ping(frame: &mut TrapFrame, ip: u32, timeout_ms: u32) {
+    set_ret(frame, netstack::ping_start(ip, timeout_ms));
+    advance(frame);
+}
+
+/// `net_ping_poll()`: the ping in flight (M8). `-EAGAIN`
+/// while it runs, the round-trip in ms when the reply
+/// arrived, a negative errno when it failed, `-EINVAL` when
+/// no ping has ever started.
+fn do_net_ping_poll(frame: &mut TrapFrame) {
+    set_ret(frame, netstack::ping_poll());
     advance(frame);
 }
 

@@ -78,6 +78,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustv-net"
+version = "0.1.0"
+dependencies = [
+ "rustv-proto",
+ "rustv-rt",
+]
+
+[[package]]
 name = "rustv-proto"
 version = "0.1.0"
 dependencies = [

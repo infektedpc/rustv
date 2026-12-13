@@ -268,7 +268,7 @@ impl Init {
             return;
         }
         // 3. Text messages: `ready <name>`, `initctl <cmd>`,
-        // `switched <gen>`.
+        // `net <cmd>`, `switched <gen>`.
         let Ok(text) = core::str::from_utf8(&env.payload) else {
             return;
         };
@@ -276,6 +276,8 @@ impl Init {
             self.on_ready(name.trim());
         } else if let Some(rest) = text.strip_prefix("initctl ") {
             self.on_initctl_text(env.sender_pid, rest);
+        } else if let Some(rest) = text.strip_prefix("net ") {
+            self.on_net_text(env.sender_pid, rest);
         } else if let Some(rest) = text.strip_prefix("switched ") {
             rt::print(&format!("init: seat: session switched ({})\n", rest.trim()));
         }
@@ -546,6 +548,35 @@ impl Init {
             }
             r => {
                 rt::print(&format!("init: could not spawn initctl (errno {})\n", r));
+            }
+        }
+    }
+
+    /// Forward `net <cmd>` text to the net service (M8),
+    /// mirroring `on_initctl_text` — but the net service is a
+    /// long-lived service, not a transient client, so the
+    /// command goes to the registered `net` pid directly (no
+    /// spawn). A missing net service is logged, not fatal.
+    fn on_net_text(&mut self, _sender: u32, cmd: &str) {
+        let cmd = cmd.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        match rt::lookup_name("net") {
+            r if r > 0 => {
+                let r2 = rt::msg_send(r as u32, cmd.as_bytes());
+                if r2 < 0 {
+                    rt::print(&format!(
+                        "init: could not forward '{}' to net (errno {})\n",
+                        cmd, r2
+                    ));
+                }
+            }
+            r => {
+                rt::print(&format!(
+                    "init: no net service to forward '{}' to (errno {})\n",
+                    cmd, r
+                ));
             }
         }
     }

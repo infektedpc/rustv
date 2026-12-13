@@ -18,12 +18,26 @@ services, shell answers, disk self-test OK, zero faults**
 (sandbox; on-box with disk still owed). M5 status: **same M4
 state, 125/125 tests, clippy-clean, zero faults** (sandbox;
 the `-smp 4` spread + cross-hart IPC proof is owed on-box —
-the emulator's HSM does not start secondaries).
+the emulator's HSM does not start secondaries). M6 status:
+**manifest-driven init + initctl + seat, 161/161 tests**
+(sandbox; on-box check owed). M7 status: **display surface
+pipeline — blit cap derived from the reported display size,
+terminal relay pinned, first frame on a fresh boot; 168/168
+tests, zero faults; proven on Joel's box 2026-12-10**).
+M8 status: **networking,
+first slice — Ethernet + ARP + DHCP + ICMP echo, kernel-side
+stack, `net` service (`ping <ip>` / `status`); 214/214 tests,
+zero faults** (sandbox; the emulator has no virtio-net
+device, so no real DHCP/ping exchange happened here — the
+lease + ping to the QEMU gateway 10.0.2.2 is owed on-box;
+DNS is next, not built yet).
 
 ## Known open items
 
 - **M5 secondary-hart timer/IPI issue (unresolved on real QEMU):** under `-smp 4` on Joel's QEMU the display goes black and sh/hello/compositor never run — secondary harts appear never to take a timer or IPI trap, so their schedulers never run. A diag kernel (not in this repo) prints per-hart `sip`/`sie`/`sstatus`/`stvec`/`stimecmp`/`time`/`deadline` to pin down whether it is `stvec` or `stimecmp`; that on-box boot is still owed.
 - **On-box checks owed:** M6 manifest boot + `initctl status`/`stop` on real QEMU with disk, `-smp 4`. All M1–M6 gates pass in the sandbox only; the emulator's HSM never starts secondaries.
+- **M8 on-box check owed:** DHCP lease + ping to the QEMU gateway (10.0.2.2) on real QEMU with disk, `-smp 4` — `msg 3 net status` should show the lease, `msg 3 net ping 10.0.2.2` should print a round-trip time. The sandbox emulator has no virtio-net device, so the exchange is proven only by host tests against a fake peer. The M5 secondary-hart timer/IPI issue is still unresolved (diag1 boot owed) and could black-screen the on-box boot the same way M5 did. DNS is the next networking step, after the on-box DHCP/ping proof.
+- **M6 frozen ELF lost (2026-12-09):** M7's first `scripts/build-ordered.sh` run used the script's stale default name and overwrote `builds/rustv-fresh-kernel-m6` with the M7 binary; the mislabelled file was deleted. The M6 binary is gone from the workspace — its source is on GitHub at head `1eb27a63` and M7 supersedes it. The script default is now m8.
 
 ## Layout
 
@@ -46,7 +60,7 @@ rustv-fresh/
       plic.rs           PLIC init/claim/complete, UART IRQ 10, external handler
       trap.rs           trap entry asm + 288-byte frame + handler (SIE off throughout)
   run-qemu.sh           build + boot (QEMU on Joel's box, rv64-emu in the sandbox)
-  PLAN.md               milestone roadmap M1–M6
+  PLAN.md               milestone roadmap M1–M7
 ```
 
 ## Build

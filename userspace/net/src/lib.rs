@@ -1,0 +1,324 @@
+//! The net service (M8): the userspace front of the kernel's
+//! network stack.
+//!
+//! It registers the name `net`, tells init it is ready
+//! (`ready net`), and answers text commands on its mailbox:
+//!
+//! ```text
+//! ping <dotted-ip>   — ICMP echo to the address, prints the
+//!                        round-trip time (or why it failed)
+//! status             — the MAC, the DHCP lease (or "no lease
+//!                        yet"), the gateway, the DNS server
+//! ```
+//!
+//! Init forwards `net <cmd>` text to it (see
+//! `userspace/init`), so from the shell it is
+//! `msg 3 net ping 10.0.2.2` — sh's `msg` builtin sends raw
+//! text to a pid's mailbox, and PID 1 forwards the `net`
+//! prefix on. The service speaks only through the three net
+//! syscalls (`net_status` / `net_ping` / `net_ping_poll`);
+//! it never touches a device directly.
+//!
+//! No net device (the sandbox emulator has none — its virtio
+//! bus carries block, GPU and input only) is a normal state,
+//! not a crash: `status` prints `net: no net device` and the
+//! service keeps running. Exiting would only make init
+//! restart it forever under `restart = "always"`.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use rustv_proto::{MailboxMsg, NetStatus, NET_FLAG_LEASED, NET_FLAG_UP};
+use rustv_rt as rt;
+
+/// Parse a dotted quad (`10.0.2.2`) into the u32 the kernel
+/// wants (big-endian byte order, as in `NetStatus`). `None`
+/// for anything malformed — never a panic, whatever the
+/// mailbox holds.
+pub fn parse_ip(s: &str) -> Option<u32> {
+    let mut parts = s.split('.');
+    let mut ip: u32 = 0;
+    for _ in 0..4 {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 {
+            return None;
+        }
+        let mut v: u32 = 0;
+        for &c in part.as_bytes() {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            v = v * 10 + (c - b'0') as u32;
+            if v > 255 {
+                return None;
+            }
+        }
+        ip = (ip << 8) | v;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ip)
+}
+
+/// The one-line status report for a `NetStatus` (the `status`
+/// command's body, minus the `net: ` prefix).
+pub fn status_line(st: &NetStatus) -> String {
+    let mac = st.mac;
+    if st.flags & NET_FLAG_UP == 0 {
+        return format!(
+            "no net device (mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        );
+    }
+    let mut line = format!(
+        "mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    );
+    if st.flags & NET_FLAG_LEASED == 0 {
+        line.push_str(" — no lease yet");
+        return line;
+    }
+    let mut ipb = [0u8; 16];
+    let mut maskb = [0u8; 16];
+    let mut gwb = [0u8; 16];
+    let mut dnsb = [0u8; 16];
+    let n = NetStatus::fmt_ip_into(st.ip, &mut ipb);
+    let ip = core::str::from_utf8(&ipb[..n]).unwrap_or("?");
+    let n = NetStatus::fmt_ip_into(st.netmask, &mut maskb);
+    let mask = core::str::from_utf8(&maskb[..n]).unwrap_or("?");
+    let n = NetStatus::fmt_ip_into(st.gateway, &mut gwb);
+    let gw = core::str::from_utf8(&gwb[..n]).unwrap_or("?");
+    let n = NetStatus::fmt_ip_into(st.dns, &mut dnsb);
+    let dns = core::str::from_utf8(&dnsb[..n]).unwrap_or("?");
+    format!("{line} — lease {ip}/{mask} gw {gw} dns {dns}")
+}
+
+/// The failure line for a ping that did not come back (the
+/// kernel's errno, in words). `err` is the syscall's negative
+/// errno, as returned — the match negates it before comparing
+/// against the positive constants.
+pub fn ping_error_line(ip: u32, err: i64) -> String {
+    let mut buf = [0u8; 16];
+    let n = NetStatus::fmt_ip_into(ip, &mut buf);
+    let ip = core::str::from_utf8(&buf[..n]).unwrap_or("?");
+    let why = match -err {
+        rustv_proto::ENODEV => "no net device",
+        rustv_proto::EADDRNOTAVAIL => "no lease yet",
+        rustv_proto::ENETUNREACH => "network unreachable",
+        rustv_proto::EHOSTUNREACH => "host unreachable",
+        rustv_proto::ETIMEDOUT => "request timed out",
+        rustv_proto::EBUSY => "a ping is already running",
+        _ => "error",
+    };
+    format!("net: ping {ip}: {why} (errno {err})")
+}
+
+/// The net service's runtime state. It holds no state beyond
+/// its name registration: init's pid is only needed at
+/// startup, for the `ready net` message.
+#[derive(Default)]
+pub struct Net;
+
+impl Net {
+    /// Register the name, find init, announce readiness.
+    /// Init registers its name before spawning services, so
+    /// the lookup should land at once; it retries anyway
+    /// (yielding between tries) rather than giving up and
+    /// dying — a service that exits at boot is restarted
+    /// forever, and a loud retry loop beats a silent death.
+    pub fn new() -> Net {
+        let _ = rt::register_name("net");
+        let mut init_pid = 0;
+        for _ in 0..1000 {
+            let r = rt::lookup_name("init");
+            if r > 0 {
+                init_pid = r as u32;
+                break;
+            }
+            rt::yield_now();
+        }
+        if init_pid > 0 {
+            let _ = rt::msg_send(init_pid, b"ready net");
+        }
+        Net
+    }
+
+    /// Handle one mailbox message (the stamped envelope
+    /// stripped by the caller). Text only; anything else is
+    /// ignored, never a panic.
+    pub fn handle_message(&mut self, buf: &[u8]) {
+        let Some(env) = MailboxMsg::parse(buf) else {
+            return;
+        };
+        let Ok(text) = core::str::from_utf8(&env.payload) else {
+            return;
+        };
+        let text = text.trim();
+        if let Some(rest) = text.strip_prefix("ping ") {
+            self.on_ping(rest.trim());
+        } else if text == "status" {
+            self.on_status();
+        } else if !text.is_empty() {
+            rt::print("net: usage: ping <ip> | status\n");
+        }
+    }
+
+    /// `ping <ip>`: start the echo, then poll until it
+    /// finishes (yielding between polls — the reply is
+    /// driven by hart 0's tick, not by us). Prints the
+    /// round-trip or the reason it failed.
+    fn on_ping(&mut self, arg: &str) {
+        let Some(ip) = parse_ip(arg) else {
+            rt::print(&format!("net: bad address '{arg}'\n"));
+            return;
+        };
+        match rt::net_ping(ip, 5000) {
+            r if r < 0 => {
+                rt::print(&format!("{}\n", ping_error_line(ip, r)));
+                return;
+            }
+            _ => {}
+        }
+        loop {
+            match rt::net_ping_poll() {
+                r if r >= 0 => {
+                    let mut buf = [0u8; 16];
+                    let n = NetStatus::fmt_ip_into(ip, &mut buf);
+                    let ip = core::str::from_utf8(&buf[..n]).unwrap_or("?");
+                    rt::print(&format!("net: reply from {ip}: time={r} ms\n"));
+                    return;
+                }
+                r if r == -rustv_proto::EAGAIN => {
+                    rt::yield_now();
+                }
+                r => {
+                    rt::print(&format!("{}\n", ping_error_line(ip, r)));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `status`: read the block and print it. `-ENODEV` (no
+    /// device — the sandbox) is a state, not a failure: it
+    /// prints the same line the formatter would, from a
+    /// zeroed block.
+    fn on_status(&mut self) {
+        let mut raw = [0u8; 28];
+        match rt::net_status(&mut raw) {
+            0 => {
+                let st = NetStatus {
+                    flags: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                    ip: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+                    netmask: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+                    gateway: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+                    dns: u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
+                    mac: [raw[20], raw[21], raw[22], raw[23], raw[24], raw[25]],
+                    reserved: [0; 2],
+                };
+                rt::print(&format!("net: {}\n", status_line(&st)));
+            }
+            r if r == -rustv_proto::ENODEV => {
+                rt::print("net: no net device\n");
+            }
+            r => {
+                rt::print(&format!("net: status failed (errno {r})\n"));
+            }
+        }
+    }
+
+    /// The service loop: drain the mailbox (non-blocking),
+    /// yield. Never returns.
+    pub fn run(&mut self) -> ! {
+        let mut buf = [0u8; 512];
+        loop {
+            match rt::msg_try_recv_stamped(&mut buf) {
+                n if n > 0 => {
+                    self.handle_message(&buf[..n as usize]);
+                }
+                _ => {
+                    rt::yield_now();
+                }
+            }
+        }
+    }
+}
+
+/// The binary entry: build the service and run it.
+pub fn main() -> i32 {
+    let mut net = Net::new();
+    net.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ip_accepts_dotted_quads() {
+        assert_eq!(parse_ip("10.0.2.2"), Some(0x0a000202));
+        assert_eq!(parse_ip("0.0.0.0"), Some(0));
+        assert_eq!(parse_ip("255.255.255.255"), Some(0xffffffff));
+        assert_eq!(parse_ip("192.168.1.1"), Some(0xc0a80101));
+    }
+
+    #[test]
+    fn parse_ip_rejects_malformed_input() {
+        assert_eq!(parse_ip(""), None);
+        assert_eq!(parse_ip("10.0.2"), None);
+        assert_eq!(parse_ip("10.0.2.2.1"), None);
+        assert_eq!(parse_ip("10.0.2.256"), None);
+        assert_eq!(parse_ip("10.0.2.x"), None);
+        assert_eq!(parse_ip("10..2.2"), None);
+        assert_eq!(parse_ip("10.0.2.2 "), None);
+        assert_eq!(parse_ip(" 10.0.2.2"), None);
+    }
+
+    #[test]
+    fn status_line_covers_no_device_no_lease_and_leased() {
+        let down = NetStatus {
+            mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            ..NetStatus::default()
+        };
+        assert!(status_line(&down).starts_with("no net device"));
+        let up = NetStatus {
+            flags: NET_FLAG_UP,
+            mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            ..NetStatus::default()
+        };
+        assert!(status_line(&up).contains("no lease yet"));
+        let leased = NetStatus {
+            flags: NET_FLAG_UP | NET_FLAG_LEASED,
+            ip: 0x0a00020f,
+            netmask: 0xffffff00,
+            gateway: 0x0a000202,
+            dns: 0x08080808,
+            mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            reserved: [0; 2],
+        };
+        let line = status_line(&leased);
+        assert!(line.contains("10.0.2.15/255.255.255.0"), "{line}");
+        assert!(line.contains("gw 10.0.2.2"), "{line}");
+        assert!(line.contains("dns 8.8.8.8"), "{line}");
+    }
+
+    #[test]
+    fn ping_error_lines_name_the_failure() {
+        // The service passes the syscall's NEGATIVE errno.
+        assert!(ping_error_line(0x0a000202, -rustv_proto::ETIMEDOUT)
+            .contains("request timed out"));
+        assert!(ping_error_line(0x0a000202, -rustv_proto::ENODEV)
+            .contains("no net device"));
+        assert!(ping_error_line(0x0a000202, -rustv_proto::EHOSTUNREACH)
+            .contains("host unreachable"));
+        assert!(ping_error_line(0x0a000202, -999).contains("error"));
+        // The line carries the `net: ` prefix and the errno.
+        let line = ping_error_line(0x0a000202, -rustv_proto::ENODEV);
+        assert!(line.starts_with("net: ping 10.0.2.2: "), "{line}");
+        assert!(line.contains("(errno -19)"), "{line}");
+    }
+}

@@ -260,6 +260,214 @@ pub unsafe fn virtio_mmio_bases(dtb: *const u8, out: &mut [u64; MAX_VIRTIO_NODES
     }
 }
 
+/// The `memory` node's first `reg` entry: `(base, size)`.
+///
+/// The DTB's `memory` node is the firmware's own statement of
+/// how much RAM the machine has — the kernel must read it
+/// instead of assuming a size (M7 assumed 1 GiB and died on a
+/// 128 MiB machine: the seat program's slot base `0x88000000`
+/// was the first byte past RAM). A node matches when its name
+/// starts with `memory` (the usual `memory@80000000`) or its
+/// `device_type` is `"memory"`. The first `reg` pair wins; a
+/// node with no `reg`, a null pointer, a bad magic, or a
+/// malformed tree yields `None`.
+///
+/// # Safety
+/// Same contract as `virtio_mmio_bases`: `dtb` must point at a
+/// readable FDT blob of at least its own `totalsize` bytes.
+pub unsafe fn memory_region(dtb: *const u8) -> Option<(u64, u64)> {
+    if dtb.is_null() {
+        return None;
+    }
+    let magic = u32::from_be_bytes(core::ptr::read_unaligned(dtb as *const [u8; 4]));
+    if magic != FDT_MAGIC {
+        return None;
+    }
+    let totalsize =
+        u32::from_be_bytes(core::ptr::read_unaligned(dtb.add(4) as *const [u8; 4])) as usize;
+    if !(40..=FDT_MAX_SIZE).contains(&totalsize) {
+        return None;
+    }
+    // SAFETY: same as in `virtio_mmio_bases` — the caller
+    // guarantees a readable blob of `totalsize` bytes; every
+    // access below is bounds-checked against this slice.
+    let blob = core::slice::from_raw_parts(dtb, totalsize);
+    let off_struct = be32(blob, 8).filter(|&o| (o as usize) < totalsize)? as usize;
+    let off_strings = be32(blob, 12).filter(|&o| (o as usize) < totalsize)? as usize;
+    let mut pos = off_struct;
+    let mut depth = 0usize;
+    let mut stack = [MemFrame {
+        child_addr_cells: 2,
+        child_size_cells: 1,
+        is_memory: false,
+        pending_reg: None,
+    }; FDT_MAX_DEPTH];
+    loop {
+        let token = be32(blob, pos)?;
+        pos += 4;
+        match token {
+            FDT_BEGIN_NODE => {
+                if depth >= FDT_MAX_DEPTH {
+                    return None;
+                }
+                // Node name: NUL-terminated, padded to 4.
+                let mut end = pos;
+                while end < totalsize && blob[end] != 0 {
+                    end += 1;
+                }
+                if end >= totalsize {
+                    return None;
+                }
+                // `memory@80000000` (or a bare `memory`).
+                let name = &blob[pos..end];
+                let name_is_memory = name.len() >= 6
+                    && &name[..6] == b"memory"
+                    && (name.len() == 6 || name[6] == b'@');
+                pos = (end + 1).div_ceil(4) * 4;
+                // Inherit the parent's child-cell sizes (the
+                // root inherits the spec defaults, 2 and 1).
+                let parent = if depth == 0 {
+                    stack[0]
+                } else {
+                    stack[depth - 1]
+                };
+                stack[depth] = MemFrame {
+                    child_addr_cells: parent.child_addr_cells,
+                    child_size_cells: parent.child_size_cells,
+                    is_memory: name_is_memory,
+                    pending_reg: None,
+                };
+                depth += 1;
+            }
+            FDT_END_NODE => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                let frame = stack[depth];
+                // The first memory node with a `reg` wins; a
+                // memory node without one is skipped, not fatal
+                // — a later node may carry the range.
+                if frame.is_memory {
+                    if let Some(reg) = frame.pending_reg {
+                        return Some(reg);
+                    }
+                }
+            }
+            FDT_PROP => {
+                let len = be32(blob, pos)? as usize;
+                let nameoff = be32(blob, pos + 4)?;
+                let val_off = pos + 8;
+                let value = blob.get(val_off..val_off + len)?;
+                pos = (val_off + len).div_ceil(4) * 4;
+                if depth == 0 {
+                    continue;
+                }
+                // The parent's cell sizes (for the `reg` read
+                // below) are copied out before the frame borrow.
+                let parent_addr_cells = if depth >= 2 {
+                    stack[depth - 2].child_addr_cells
+                } else {
+                    2
+                };
+                let parent_size_cells = if depth >= 2 {
+                    stack[depth - 2].child_size_cells
+                } else {
+                    2
+                };
+                let frame = &mut stack[depth - 1];
+                if name_eq(blob, off_strings, nameoff, b"#address-cells") {
+                    if len == 4 {
+                        if let Some(v) = be32(blob, val_off) {
+                            frame.child_addr_cells = v;
+                        }
+                    }
+                } else if name_eq(blob, off_strings, nameoff, b"#size-cells") {
+                    if len == 4 {
+                        if let Some(v) = be32(blob, val_off) {
+                            frame.child_size_cells = v;
+                        }
+                    }
+                } else if name_eq(blob, off_strings, nameoff, b"device_type") {
+                    if compatible_has(value, b"memory") {
+                        frame.is_memory = true;
+                    }
+                } else if name_eq(blob, off_strings, nameoff, b"reg") {
+                    // The first (address, size) pair, read with
+                    // the PARENT's cell sizes (the root's
+                    // children use the defaults when there is no
+                    // parent frame). Later pairs (a second RAM
+                    // bank) are ignored — both firmwares here
+                    // describe one contiguous range.
+                    let need = ((parent_addr_cells + parent_size_cells) as usize) * 4;
+                    if len >= need
+                        && (1..=2).contains(&parent_addr_cells)
+                        && (1..=2).contains(&parent_size_cells)
+                    {
+                        let mut addr: u64 = 0;
+                        for i in 0..parent_addr_cells as usize {
+                            if let Some(w) = be32(blob, val_off + i * 4) {
+                                addr = (addr << 32) | w as u64;
+                            }
+                        }
+                        let mut size: u64 = 0;
+                        for i in 0..parent_size_cells as usize {
+                            if let Some(w) =
+                                be32(blob, val_off + (parent_addr_cells as usize + i) * 4)
+                            {
+                                size = (size << 32) | w as u64;
+                            }
+                        }
+                        frame.pending_reg = Some((addr, size));
+                    }
+                }
+            }
+            FDT_NOP => {}
+            FDT_END => return None,
+            _ => return None,
+        }
+    }
+}
+
+/// One open node for the memory walk: the cell sizes its
+/// children use, whether it claims to be a memory node, and
+/// its pending first `reg` pair. The `reg` is committed at
+/// END_NODE, so the property order inside the node does not
+/// matter.
+#[derive(Clone, Copy)]
+struct MemFrame {
+    child_addr_cells: u32,
+    child_size_cells: u32,
+    is_memory: bool,
+    pending_reg: Option<(u64, u64)>,
+}
+
+/// The DTB blob's own `totalsize` (the `[dtb, dtb + totalsize)`
+/// range the kernel may read), or `None` for a null pointer, a
+/// bad magic, or an out-of-range size. Used for the fit check's
+/// DTB-overlap test.
+///
+/// # Safety
+/// `dtb` must point at a readable FDT blob of at least its own
+/// `totalsize` bytes (the firmware's DTB); only the header's
+/// first 8 bytes are read.
+pub unsafe fn blob_size(dtb: *const u8) -> Option<usize> {
+    if dtb.is_null() {
+        return None;
+    }
+    let magic = u32::from_be_bytes(core::ptr::read_unaligned(dtb as *const [u8; 4]));
+    if magic != FDT_MAGIC {
+        return None;
+    }
+    let totalsize =
+        u32::from_be_bytes(core::ptr::read_unaligned(dtb.add(4) as *const [u8; 4])) as usize;
+    if (40..=FDT_MAX_SIZE).contains(&totalsize) {
+        Some(totalsize)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,5 +634,114 @@ mod tests {
         blob[10] = 0xFF;
         blob[11] = 0xFF;
         assert_eq!(unsafe { virtio_mmio_bases(blob.as_ptr(), &mut [0u64; 8]) }, 0);
+    }
+
+    /// A DTB with a memory node at the root: 2 address/size
+    /// cells, 128 MiB at 0x80000000 (the emulator's shape).
+    fn memory_shaped(size: u64) -> Vec<u8> {
+        let mut b = Builder::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", &[2]);
+        b.prop_u32("#size-cells", &[2]);
+        b.begin_node("memory@80000000");
+        b.prop_str("device_type", "memory");
+        b.prop_u32("reg", &[0, 0x8000_0000, (size >> 32) as u32, size as u32]);
+        b.end_node();
+        b.end_node();
+        b.build()
+    }
+
+    #[test]
+    fn memory_region_reads_the_emulator_shape() {
+        let blob = memory_shaped(128 * 1024 * 1024);
+        // SAFETY: `blob` is a live, well-formed test DTB.
+        assert_eq!(
+            unsafe { memory_region(blob.as_ptr()) },
+            Some((0x8000_0000, 128 * 1024 * 1024))
+        );
+    }
+
+    #[test]
+    fn memory_region_reads_the_qemu_shape() {
+        let blob = memory_shaped(512 * 1024 * 1024);
+        // SAFETY: `blob` is a live, well-formed test DTB.
+        assert_eq!(
+            unsafe { memory_region(blob.as_ptr()) },
+            Some((0x8000_0000, 512 * 1024 * 1024))
+        );
+    }
+
+    #[test]
+    fn memory_region_matches_by_name_without_device_type() {
+        // The name alone (`memory@...`) is enough — the
+        // device_type is a second signal, not a requirement.
+        let mut b = Builder::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", &[2]);
+        b.prop_u32("#size-cells", &[2]);
+        b.begin_node("memory@80000000");
+        b.prop_u32("reg", &[0, 0x8000_0000, 0, 0x0800_0000]);
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        // SAFETY: `blob` is a live, well-formed test DTB.
+        assert_eq!(
+            unsafe { memory_region(blob.as_ptr()) },
+            Some((0x8000_0000, 0x0800_0000))
+        );
+    }
+
+    #[test]
+    fn memory_region_reads_one_cell_sizes() {
+        // A 32-bit-only DTB: 1 address cell, 1 size cell.
+        let mut b = Builder::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", &[1]);
+        b.prop_u32("#size-cells", &[1]);
+        b.begin_node("memory@80000000");
+        b.prop_str("device_type", "memory");
+        b.prop_u32("reg", &[0x8000_0000, 0x0800_0000]);
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        // SAFETY: `blob` is a live, well-formed test DTB.
+        assert_eq!(
+            unsafe { memory_region(blob.as_ptr()) },
+            Some((0x8000_0000, 0x0800_0000))
+        );
+    }
+
+    #[test]
+    fn memory_region_missing_or_regless_yields_none() {
+        // No memory node at all (the virtio-only shape).
+        let blob = emulator_shaped();
+        // SAFETY: `blob` is a live, well-formed test DTB.
+        assert_eq!(unsafe { memory_region(blob.as_ptr()) }, None);
+        // A memory node with no `reg` is skipped, not fatal.
+        let mut b = Builder::new();
+        b.begin_node("");
+        b.prop_u32("#address-cells", &[2]);
+        b.prop_u32("#size-cells", &[2]);
+        b.begin_node("memory@80000000");
+        b.prop_str("device_type", "memory");
+        b.end_node();
+        b.end_node();
+        let blob = b.build();
+        // SAFETY: `blob` is a live, well-formed test DTB.
+        assert_eq!(unsafe { memory_region(blob.as_ptr()) }, None);
+        // SAFETY: null is the documented "no DTB" input.
+        assert_eq!(unsafe { memory_region(core::ptr::null()) }, None);
+    }
+
+    #[test]
+    fn blob_size_reports_totalsize() {
+        let blob = emulator_shaped();
+        // SAFETY: `blob` is a live, well-formed test DTB.
+        assert_eq!(unsafe { blob_size(blob.as_ptr()) }, Some(blob.len()));
+        // SAFETY: null is the documented "no DTB" input.
+        assert_eq!(unsafe { blob_size(core::ptr::null()) }, None);
+        let mut bad = emulator_shaped();
+        bad[0] = 0; // bad magic
+        assert_eq!(unsafe { blob_size(bad.as_ptr()) }, None);
     }
 }

@@ -34,7 +34,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 use crate::devices;
-use crate::gpu::{GpuError, FB_BLIT_MAX_PIXELS};
+use crate::gpu::GpuError;
 use crate::tasks;
 
 /// Syscall errnos this module returns (the dispatcher negates
@@ -139,6 +139,16 @@ pub fn takeover_pid() -> Option<u32> {
     DISPLAY.lock().takeover_pid
 }
 
+/// Test-only: set (or clear, with `None`) the takeover pid
+/// directly, so host tests can drive `surface_read` / `fb_blit`
+/// without a GPU behind `devices` (no GPU is ever brought up
+/// in a host test, so `fb_takeover` always answers `-ENOSYS`
+/// there). Production code never calls this.
+#[cfg(test)]
+pub fn set_takeover_for_test(pid: Option<u32>) {
+    DISPLAY.lock().takeover_pid = pid;
+}
+
 /// The focused pid (0 = no focus).
 pub fn focus_pid() -> u32 {
     DISPLAY.lock().focus_pid
@@ -166,14 +176,15 @@ pub fn fb_takeover(pid: u32) -> Result<(), i64> {
 /// rect (4 bytes/pixel, caller stride == w) into the kernel
 /// framebuffer at (x, y), and flush that rect. Compositor-only
 /// (`-EPERM` otherwise); `-ENOSYS` with no display; a short
-/// buffer, an out-of-screen rect, or a rect over
-/// `FB_BLIT_MAX_PIXELS` is `-EINVAL`.
+/// buffer, an out-of-screen rect, or a rect over the display's
+/// pixel count (`devices::blit_max_pixels`, M7 — the reported
+/// display size, not a magic constant) is `-EINVAL`.
 pub fn fb_blit(pid: u32, pixels: &[u8], packed_rect: u64) -> Result<(), i64> {
     if takeover_pid() != Some(pid) {
         return Err(EPERM);
     }
     let (x, y, w, h) = unpack_blit_rect(packed_rect);
-    if (w as u64) * (h as u64) > FB_BLIT_MAX_PIXELS {
+    if (w as u64) * (h as u64) > devices::blit_max_pixels() {
         return Err(EINVAL);
     }
     if pixels.len() != (w as usize) * (h as usize) * 4 {
@@ -398,6 +409,71 @@ mod tests {
         for id in ids {
             surface_destroy(4, id).unwrap();
         }
+    }
+
+    /// M7: the terminal relay end to end (kernel side) — the
+    /// terminal (pid 7) submits its 256×256 surface at
+    /// (640, 60, z 2), and the compositor (pid 6, taken over)
+    /// reads it back byte-identical: header geometry, owner,
+    /// and every pixel. The probe (empty buffer) answers the
+    /// total size without copying, and a re-submit updates the
+    /// pixels the next read sees — the shape the terminal's
+    /// write → re-submit loop relies on. (The sh → screen leg
+    /// and the compositor's draw of the read surface are pinned
+    /// by the old tree's own tests: `rustv-terminal`'s
+    /// `end_to_end_shell_in_terminal_via_keyboard_events` and
+    /// `rustv-compositor`'s frame tests.)
+    #[test]
+    fn terminal_surface_relay_submit_read_roundtrips() {
+        let _g = TEST_LOCK.lock();
+        // The terminal's geometry, from `rustv-terminal`.
+        let (tx, ty, tw, th, tz) = (640u32, 60u32, 256u32, 256u32, 2u32);
+        let geom = pack_surface_geom(tx, ty, tw, th, tz);
+        let n_px = (tw * th * 4) as usize;
+        let mut px = alloc::vec![0u8; n_px];
+        px[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        px[n_px - 4..].copy_from_slice(&[0x55, 0x66, 0x77, 0x88]);
+        px[1000..1004].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let id = surface_submit(7, 0, geom, &px).unwrap();
+
+        // The compositor takes over (test seam: no GPU in host
+        // tests, so the real `fb_takeover` would say -ENOSYS).
+        set_takeover_for_test(Some(6));
+        // Probe: the total bytes the surface needs.
+        let mut probe = [0u8; 0];
+        let total = surface_read(6, id, &mut probe).unwrap();
+        assert_eq!(total, SURFACE_HEADER_LEN + n_px);
+        // Full read.
+        let mut buf = alloc::vec![0u8; total];
+        let n = surface_read(6, id, &mut buf).unwrap();
+        assert_eq!(n, total);
+        // A re-submit updates what the next read sees.
+        let mut px2 = alloc::vec![0x99u8; n_px];
+        px2[0..4].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(surface_submit(7, id, geom, &px2), Ok(id));
+        let mut buf2 = alloc::vec![0u8; total];
+        let n2 = surface_read(6, id, &mut buf2).unwrap();
+        assert_eq!(n2, total);
+        // Clean up BEFORE asserting (a failed assert must not
+        // leak the takeover into the next test).
+        assert_eq!(surface_destroy(7, id), Ok(()));
+        set_takeover_for_test(None);
+        // Header: id, x, y, w, h, z, pixel_len, owner.
+        let rd = |b: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+        };
+        assert_eq!(rd(&buf, 0), id);
+        assert_eq!((rd(&buf, 4), rd(&buf, 8)), (tx, ty));
+        assert_eq!((rd(&buf, 12), rd(&buf, 16)), (tw, th));
+        assert_eq!(rd(&buf, 20), tz);
+        assert_eq!(rd(&buf, 24), n_px as u32);
+        assert_eq!(rd(&buf, 28), 7);
+        // Pixels: byte-identical to the submit.
+        assert_eq!(&buf[SURFACE_HEADER_LEN..], &px[..]);
+        assert_eq!(&buf[1000 + SURFACE_HEADER_LEN..1004 + SURFACE_HEADER_LEN], &[0xAA, 0xBB, 0xCC, 0xDD]);
+        // The re-submit's pixels, on the second read.
+        assert_eq!(&buf2[SURFACE_HEADER_LEN..SURFACE_HEADER_LEN + 4], &[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(&buf2[SURFACE_HEADER_LEN + 4..], &px2[4..]);
     }
 
     #[test]

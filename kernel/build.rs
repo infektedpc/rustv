@@ -32,7 +32,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const PROGRAMS: [&str; 7] = [
+const PROGRAMS: [&str; 8] = [
     "hello",
     "sh",
     "init",
@@ -40,6 +40,7 @@ const PROGRAMS: [&str; 7] = [
     "terminal",
     "seat",
     "initctl",
+    "net",
 ];
 
 fn main() {

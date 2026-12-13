@@ -380,6 +380,25 @@ pub fn init() {
     }
 }
 
+/// End of the kernel image + heap reservation (the kernel's
+/// high-water mark: the image, the boot stacks and the 16 MiB
+/// heap all sit below it). The fit check uses it as the
+/// boundary no userspace footprint may cross. On the host
+/// there is no reservation: 0.
+pub fn heap_end() -> usize {
+    #[cfg(target_arch = "riscv64")]
+    {
+        extern "C" {
+            static __heap_end: u8;
+        }
+        unsafe { &__heap_end as *const u8 as usize }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        0
+    }
+}
+
 /// Boot smoke test (riscv64 only): exercise the real global
 /// allocator with `Box` and `Vec`, free everything, reallocate,
 /// and report. A failure panics, which halts the boot loudly

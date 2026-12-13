@@ -107,12 +107,18 @@ pub fn rearm(hart: usize) {
 /// with SIE off (rule 1) — it never enables interrupts itself;
 /// `sret` restores them from the frame's SPIE bit on return to
 /// the idle loop.
+///
+/// M8: hart 0's tick also runs the network poll (drain RX,
+/// drive DHCP/ping timers, transmit) — the poll lives in
+/// `netstack`, one lock, no re-entry, and the lease line
+/// prints after that lock drops.
 pub fn on_tick(hart: usize) {
     if hart >= crate::tasks::MAX_HARTS {
         return;
     }
     let tick = TICKS_PER_HART[hart].fetch_add(1, Ordering::Relaxed) + 1;
     rearm(hart);
+    crate::netstack::poll_tick(hart);
     if tick.is_multiple_of(100) {
         crate::println!(
             "riscv: hart {} uptime {} ticks ({} ms)",
