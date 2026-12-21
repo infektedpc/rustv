@@ -65,6 +65,13 @@ name = "rustv-hal"
 version = "0.1.0"
 
 [[package]]
+name = "rustv-hello"
+version = "0.1.0"
+dependencies = [
+ "rustv-rt",
+]
+
+[[package]]
 name = "rustv-init"
 version = "0.1.0"
 dependencies = [

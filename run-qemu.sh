@@ -26,7 +26,10 @@ export PATH="$HOME/.cargo/bin:$PATH"
 # root does NOT guarantee that order.
 scripts/build-ordered.sh
 ELF="target/riscv64gc-unknown-none-elf/debug/rustv-fresh-kernel"
-DISK="$HOME/workspace/rustv/disk-riscv.img"
+# Disk lives beside this script now (old rustv/ tree deleted
+# 2026-12-14; image recovered from surviving identical copies,
+# 8,422,912 B, sha256 ea831e67...c08). RUSTV_DISK overrides.
+DISK="${RUSTV_DISK:-$PWD/disk-riscv.img}"
 
 if command -v qemu-system-riscv64 >/dev/null 2>&1; then
     exec qemu-system-riscv64 \

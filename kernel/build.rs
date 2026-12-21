@@ -11,8 +11,8 @@
 //!    (Joel's box: the old-tree checkout)
 //! 3. `~/workspace/rustv/rustv-<name>/target/riscv64gc-unknown-none-elf/debug/<name>`
 //!    (this sandbox's old tree — the fallback for the programs
-//!    the fresh tree has not rewritten yet: hello, sh,
-//!    compositor, terminal)
+//!    the fresh tree has not rewritten yet: sh, compositor,
+//!    terminal (hello was rewritten 2026-12-20))
 //!
 //! The order matters: the old tree still has a stale `init`
 //! binary (its hardcoded 4-service list, no seat, no

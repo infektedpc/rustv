@@ -1,0 +1,18 @@
+[package]
+name = "rustv-hello"
+version = "0.1.0"
+edition = "2021"
+description = "RustV hello: the smallest userspace proof program — prints its pid, IPCs the shell, exits 0. Fresh-tree rewrite of the old-tree program (2026-12-20); the old source is not in this sandbox."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustv_hello"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+test = false
+
+[dependencies]
+rustv-rt = { path = "../rt" }
