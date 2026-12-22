@@ -8,9 +8,13 @@
 #   1. fmt --check
 #   2. cargo test --lib (host, plain) — M6 gate was 161/161;
 #      diag work added 6, the HAL split moved tests into
-#      rustv-hal, upstream M7-M8 added the rest; merged tree
-#      expects 230/230 (kernel 148, hal 58, init 6, initctl 2,
-#      net 4, proto 7, rt 4, seat 1).
+#      rustv-hal, upstream M7-M8 added the rest, the display
+#      cleanup and the sh rewrite (2026-12-22) the rest,
+#      then the terminal rewrite + sh sink seam
+#      (2026-12-22) 9 more;
+#      tree expects 267/267 (kernel 150, hal 58, init 6,
+#      initctl 2, net 4, proto 10, rt 6, seat 1, hello 2,
+#      sh 11, fb 4, compositor 5, terminal 8).
 #   3. cargo test --lib --features diag-m5 (host, diag on)
 #   4. cargo clippy --lib (host)
 #   5. cargo clippy --lib --target riscv64gc-unknown-none-elf
@@ -25,11 +29,11 @@
 #   CARGO_NET_OFFLINE=true unless those crates are cached.
 # - CARGO_BUILD_JOBS=1 is recommended in this sandbox: four
 #   repo workers compile in parallel and memory is tight.
-# - The kernel build embeds userspace ELFs; hello/sh/
-#   compositor/terminal come from the old tree
-#   (~/workspace/rustv), which is not in this sandbox, so
-#   those embed as empty files with loud warnings — expected
-#   here, not a failure of this gate. The diag kernel is for
+# - The kernel build embeds userspace ELFs. Every program
+#   is fresh-tree now (terminal was the last, 2026-12-22);
+#   the old-tree fallback in kernel/build.rs only matters
+#   on a box whose fresh userspace was not built first —
+#   use scripts/build-ordered.sh for a bootable kernel. The diag kernel is for
 #   Joel's on-box QEMU boot (see DIAG-M5.md), not for a
 #   sandbox boot (the emulator never starts secondaries).
 # - No push to GitHub. Local work only.

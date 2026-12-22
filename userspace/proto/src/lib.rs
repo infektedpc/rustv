@@ -41,6 +41,8 @@ use serde::{Deserialize, Serialize};
 
 pub const SYS_READ: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
+pub const SYS_OPEN: u64 = 2;
+pub const SYS_CLOSE: u64 = 3;
 pub const SYS_YIELD: u64 = 24;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_SPAWN: u64 = 57;
@@ -78,17 +80,216 @@ pub const SYS_NET_PING_POLL: u64 = 1023;
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const ESRCH: i64 = 3;
+pub const EINTR: i64 = 4;
+pub const EIO: i64 = 5;
+pub const E2BIG: i64 = 7;
+pub const EBADF: i64 = 9;
+pub const ECHILD: i64 = 10;
 pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
 pub const EFAULT: i64 = 14;
 pub const EBUSY: i64 = 16;
 pub const EEXIST: i64 = 17;
 pub const ENODEV: i64 = 19;
+pub const ENOTDIR: i64 = 20;
+pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
+pub const EFBIG: i64 = 27;
+pub const ENOSPC: i64 = 28;
+pub const ENAMETOOLONG: i64 = 36;
+pub const ENOSYS: i64 = 38;
 pub const EADDRNOTAVAIL: i64 = 99;
 pub const ENETUNREACH: i64 = 101;
 pub const ETIMEDOUT: i64 = 110;
 pub const EHOSTUNREACH: i64 = 113;
+
+/// The printable name of a (positive) errno, for shell error
+/// lines. The kernel returns errnos negated, so callers pass
+/// `-ret`. Unknown values read as `EUNKNOWN` — printing a
+/// made-up name would be worse than admitting the gap.
+pub fn errno_name(errno: i64) -> &'static str {
+    match errno {
+        EPERM => "EPERM",
+        ENOENT => "ENOENT",
+        ESRCH => "ESRCH",
+        EINTR => "EINTR",
+        EIO => "EIO",
+        E2BIG => "E2BIG",
+        EBADF => "EBADF",
+        ECHILD => "ECHILD",
+        EAGAIN => "EAGAIN",
+        ENOMEM => "ENOMEM",
+        EFAULT => "EFAULT",
+        EBUSY => "EBUSY",
+        EEXIST => "EEXIST",
+        ENODEV => "ENODEV",
+        ENOTDIR => "ENOTDIR",
+        EISDIR => "EISDIR",
+        EINVAL => "EINVAL",
+        EFBIG => "EFBIG",
+        ENOSPC => "ENOSPC",
+        ENAMETOOLONG => "ENAMETOOLONG",
+        ENOSYS => "ENOSYS",
+        EADDRNOTAVAIL => "EADDRNOTAVAIL",
+        ENETUNREACH => "ENETUNREACH",
+        ETIMEDOUT => "ETIMEDOUT",
+        EHOSTUNREACH => "EHOSTUNREACH",
+        _ => "EUNKNOWN",
+    }
+}
+
+/// Open flags (mirrored from `kernel/src/fs.rs` `flags` — the
+/// Linux values, which the kernel passes through unchanged).
+/// `O_CREAT` auto-creates parents; opening a directory
+/// without `O_DIRECTORY` is `-EISDIR`, opening a file with
+/// it is `-ENOTDIR`.
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 0o100;
+pub const O_TRUNC: u32 = 0o1000;
+pub const O_APPEND: u32 = 0o2000;
+pub const O_DIRECTORY: u32 = 0o200000;
+
+/// Most bytes one file `read`/`write` moves per syscall (the
+/// kernel's `FS_IO_MAX`); a longer request is a short count
+/// and the caller retries.
+pub const FS_IO_MAX: usize = 4096;
+
+/// Pack a surface geometry (x, y, w, h, z) into the u64
+/// `surface_submit` takes: x bits 0..12, y 12..24, w 24..36,
+/// h 36..48, z 48..56 (mirrored from
+/// `kernel/src/surfaces.rs` `pack_surface_geom`). Fields are
+/// masked, not range-checked — the kernel rejects w/h of 0
+/// (`-EINVAL`) or over 256 (`-EFBIG`).
+pub const fn pack_surface_geom(x: u32, y: u32, w: u32, h: u32, z: u32) -> u64 {
+    pack_blit_rect(x, y, w, h) | (((z & 0xff) as u64) << 48)
+}
+
+/// Pack a blit rect (x, y, w, h) into the u64 `fb_blit`
+/// takes: x bits 0..12, y 12..24, w 24..36, h 36..48
+/// (mirrored from `kernel/src/surfaces.rs` `pack_blit_rect`).
+pub const fn pack_blit_rect(x: u32, y: u32, w: u32, h: u32) -> u64 {
+    ((x & 0xfff) as u64)
+        | (((y & 0xfff) as u64) << 12)
+        | (((w & 0xfff) as u64) << 24)
+        | (((h & 0xfff) as u64) << 36)
+}
+
+/// Unpack a blit rect packed by [`pack_blit_rect`].
+pub const fn unpack_blit_rect(packed: u64) -> (u32, u32, u32, u32) {
+    (
+        (packed & 0xfff) as u32,
+        ((packed >> 12) & 0xfff) as u32,
+        ((packed >> 24) & 0xfff) as u32,
+        ((packed >> 36) & 0xfff) as u32,
+    )
+}
+
+/// Unpack a surface geometry packed by [`pack_surface_geom`].
+pub const fn unpack_surface_geom(packed: u64) -> (u32, u32, u32, u32, u32) {
+    let (x, y, w, h) = unpack_blit_rect(packed);
+    (x, y, w, h, ((packed >> 48) & 0xff) as u32)
+}
+
+/// Bytes in a `surface_read` header (8 × u32 LE: id, x, y,
+/// w, h, z, pixel_len, owner_pid — mirrored from
+/// `kernel/src/surfaces.rs` `SURFACE_HEADER_LEN`).
+pub const SURFACE_HEADER_LEN: usize = 32;
+/// Most surfaces in the kernel pool (ids 1..=8).
+pub const MAX_SURFACES: u32 = 8;
+/// Largest surface width/height in pixels.
+pub const MAX_SURFACE_DIM: u32 = 256;
+
+/// A parsed `surface_read` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceHeader {
+    pub id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub z: u32,
+    pub pixel_len: u32,
+    pub owner_pid: u32,
+}
+
+/// Parse a `surface_read` header; `None` if `buf` is short.
+pub fn parse_surface_header(buf: &[u8]) -> Option<SurfaceHeader> {
+    if buf.len() < SURFACE_HEADER_LEN {
+        return None;
+    }
+    let f = |i: usize| u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+    Some(SurfaceHeader {
+        id: f(0),
+        x: f(4),
+        y: f(8),
+        w: f(12),
+        h: f(16),
+        z: f(20),
+        pixel_len: f(24),
+        owner_pid: f(28),
+    })
+}
+
+/// Bytes in one `task_list` entry (pid u64 + name[16]).
+pub const TASK_INFO_LEN: usize = 24;
+/// Bytes in a `task_list` entry's name field.
+pub const TASK_NAME_LEN: usize = 16;
+
+/// Parse one `task_list` entry into (pid, name bytes);
+/// `None` if `buf` is short. The name is NUL-padded, not
+/// NUL-terminated when exactly 16 bytes.
+pub fn parse_task_entry(buf: &[u8]) -> Option<(u32, [u8; TASK_NAME_LEN])> {
+    if buf.len() < TASK_INFO_LEN {
+        return None;
+    }
+    let pid = u64::from_le_bytes(buf[0..8].try_into().ok()?) as u32;
+    let mut name = [0u8; TASK_NAME_LEN];
+    name.copy_from_slice(&buf[8..TASK_INFO_LEN]);
+    Some((pid, name))
+}
+
+/// Input event kinds (`kernel/src/vinput.rs` `kind`).
+pub const INPUT_KIND_UNKNOWN: u16 = 0;
+pub const INPUT_KIND_KEYBOARD: u16 = 1;
+pub const INPUT_KIND_MOUSE: u16 = 2;
+/// evdev event types (`kernel/src/vinput.rs` `ev`).
+pub const EV_SYN: u16 = 0;
+pub const EV_KEY: u16 = 1;
+pub const EV_REL: u16 = 2;
+pub const EV_ABS: u16 = 3;
+/// Mouse codes: REL_X/REL_Y axes, BTN_LEFT button.
+pub const REL_X: u16 = 0;
+pub const REL_Y: u16 = 1;
+pub const ABS_X: u16 = 0;
+pub const ABS_Y: u16 = 1;
+pub const BTN_LEFT: u16 = 0x110;
+/// Bytes in one `input_poll` event record.
+pub const INPUT_EVENT_LEN: usize = 12;
+
+/// One decoded `input_poll` event: kind @0, ev_type @2,
+/// code @4, 2 pad bytes, value i32 @8 (all LE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputEvent {
+    pub kind: u16,
+    pub ev_type: u16,
+    pub code: u16,
+    pub value: i32,
+}
+
+/// Decode an `input_poll` record; `None` if `buf` is short.
+pub fn parse_input_event(buf: &[u8]) -> Option<InputEvent> {
+    if buf.len() < INPUT_EVENT_LEN {
+        return None;
+    }
+    Some(InputEvent {
+        kind: u16::from_le_bytes([buf[0], buf[1]]),
+        ev_type: u16::from_le_bytes([buf[2], buf[3]]),
+        code: u16::from_le_bytes([buf[4], buf[5]]),
+        value: i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+    })
+}
 
 /// Handle objects (mirrored from kernel/src/handles.rs —
 /// the seat grants these, so the numbers must match).
@@ -240,10 +441,7 @@ impl Manifest {
                 ));
             }
             if !s.wants.is_empty() {
-                return Err(format!(
-                    "service '{}': wants is reserved in M6",
-                    s.name
-                ));
+                return Err(format!("service '{}': wants is reserved in M6", s.name));
             }
             for c in &s.capabilities {
                 if is_device_cap(c) {
@@ -254,10 +452,7 @@ impl Manifest {
                     ));
                 }
                 if cap_bit(c).is_none() {
-                    return Err(format!(
-                        "service '{}': unknown capability '{}'",
-                        s.name, c
-                    ));
+                    return Err(format!("service '{}': unknown capability '{}'", s.name, c));
                 }
             }
             for a in &s.after {
@@ -268,10 +463,7 @@ impl Manifest {
                     ));
                 }
                 if a == &s.name {
-                    return Err(format!(
-                        "service '{}': after itself",
-                        s.name
-                    ));
+                    return Err(format!("service '{}': after itself", s.name));
                 }
             }
         }
@@ -404,10 +596,7 @@ impl NetStatus {
     pub fn fmt_ip_into(addr: u32, buf: &mut [u8]) -> usize {
         let b = addr.to_be_bytes();
         let mut w = SliceWriter { buf, n: 0 };
-        let _ = core::fmt::write(
-            &mut w,
-            format_args!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]),
-        );
+        let _ = core::fmt::write(&mut w, format_args!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]));
         w.n
     }
 
@@ -486,6 +675,8 @@ mod tests {
     fn syscall_numbers_match_the_kernel() {
         assert_eq!(SYS_READ, 0);
         assert_eq!(SYS_WRITE, 1);
+        assert_eq!(SYS_OPEN, 2);
+        assert_eq!(SYS_CLOSE, 3);
         assert_eq!(SYS_YIELD, 24);
         assert_eq!(SYS_GETPID, 39);
         assert_eq!(SYS_SPAWN, 57);
@@ -505,6 +696,110 @@ mod tests {
         assert_eq!(SYS_NET_STATUS, 1021);
         assert_eq!(SYS_NET_PING, 1022);
         assert_eq!(SYS_NET_PING_POLL, 1023);
+    }
+
+    #[test]
+    fn open_flags_and_errno_names_match_the_kernel() {
+        assert_eq!(O_RDONLY, 0);
+        assert_eq!(O_WRONLY, 1);
+        assert_eq!(O_RDWR, 2);
+        assert_eq!(O_CREAT, 0o100);
+        assert_eq!(O_TRUNC, 0o1000);
+        assert_eq!(O_APPEND, 0o2000);
+        assert_eq!(O_DIRECTORY, 0o200000);
+        assert_eq!(FS_IO_MAX, 4096);
+        // The shell prints errors by name; every errno the
+        // kernel returns must have one.
+        for (errno, name) in [
+            (EPERM, "EPERM"),
+            (ENOENT, "ENOENT"),
+            (ESRCH, "ESRCH"),
+            (EINTR, "EINTR"),
+            (EIO, "EIO"),
+            (E2BIG, "E2BIG"),
+            (EBADF, "EBADF"),
+            (ECHILD, "ECHILD"),
+            (EAGAIN, "EAGAIN"),
+            (ENOMEM, "ENOMEM"),
+            (EFAULT, "EFAULT"),
+            (EBUSY, "EBUSY"),
+            (EEXIST, "EEXIST"),
+            (ENODEV, "ENODEV"),
+            (ENOTDIR, "ENOTDIR"),
+            (EISDIR, "EISDIR"),
+            (EINVAL, "EINVAL"),
+            (EFBIG, "EFBIG"),
+            (ENOSPC, "ENOSPC"),
+            (ENAMETOOLONG, "ENAMETOOLONG"),
+            (ENOSYS, "ENOSYS"),
+            (ETIMEDOUT, "ETIMEDOUT"),
+            (EHOSTUNREACH, "EHOSTUNREACH"),
+        ] {
+            assert_eq!(errno_name(errno), name);
+        }
+        assert_eq!(errno_name(0), "EUNKNOWN");
+        assert_eq!(errno_name(9999), "EUNKNOWN");
+    }
+
+    #[test]
+    fn pack_surface_geom_matches_the_kernel_layout() {
+        // Same vectors the kernel pins: x 0..12, y 12..24,
+        // w 24..36, h 36..48, z 48..56.
+        assert_eq!(pack_surface_geom(10, 20, 30, 40, 0), 0x28_01e_014_00a);
+        assert_eq!(
+            pack_surface_geom(10, 20, 30, 40, 5),
+            0x28_01e_014_00a | (5u64 << 48)
+        );
+        // Fields mask instead of bleeding into neighbours.
+        assert_eq!(pack_surface_geom(0x1fff, 0, 0, 0, 0), 0xfff);
+        assert_eq!(pack_surface_geom(0, 0, 0, 0, 0x1ff), 0xffu64 << 48);
+        assert_eq!(
+            unpack_blit_rect(pack_blit_rect(10, 20, 30, 40)),
+            (10, 20, 30, 40)
+        );
+        assert_eq!(
+            unpack_surface_geom(pack_surface_geom(640, 60, 256, 256, 2)),
+            (640, 60, 256, 256, 2)
+        );
+    }
+
+    #[test]
+    fn surface_header_task_entry_and_input_event_parse() {
+        let mut hdr = [0u8; SURFACE_HEADER_LEN];
+        for (i, v) in [3u32, 640, 60, 256, 256, 2, 262144, 7].iter().enumerate() {
+            hdr[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let h = parse_surface_header(&hdr).unwrap();
+        assert_eq!(
+            (h.id, h.x, h.y, h.w, h.h, h.z, h.owner_pid),
+            (3, 640, 60, 256, 256, 2, 7)
+        );
+        assert_eq!(h.pixel_len, 262144);
+        assert!(parse_surface_header(&hdr[..31]).is_none());
+
+        let mut entry = [0u8; TASK_INFO_LEN];
+        entry[0..8].copy_from_slice(&9u64.to_le_bytes());
+        entry[8..16].copy_from_slice(b"terminal");
+        let (pid, name) = parse_task_entry(&entry).unwrap();
+        assert_eq!(pid, 9);
+        assert_eq!(&name[..8], b"terminal");
+        assert!(parse_task_entry(&entry[..23]).is_none());
+
+        let mut ev = [0u8; INPUT_EVENT_LEN];
+        ev[0..2].copy_from_slice(&INPUT_KIND_MOUSE.to_le_bytes());
+        ev[2..4].copy_from_slice(&EV_REL.to_le_bytes());
+        ev[4..6].copy_from_slice(&REL_X.to_le_bytes());
+        ev[8..12].copy_from_slice(&(-5i32).to_le_bytes());
+        assert_eq!(
+            parse_input_event(&ev),
+            Some(InputEvent {
+                kind: 2,
+                ev_type: 2,
+                code: 0,
+                value: -5
+            })
+        );
+        assert!(parse_input_event(&ev[..11]).is_none());
     }
 
     #[test]

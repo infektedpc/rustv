@@ -10,9 +10,9 @@
 //! 2. `$RUSTV_USERSPACE_DIR/rustv-<name>/target/riscv64gc-unknown-none-elf/debug/<name>`
 //!    (Joel's box: the old-tree checkout)
 //! 3. `~/workspace/rustv/rustv-<name>/target/riscv64gc-unknown-none-elf/debug/<name>`
-//!    (this sandbox's old tree — the fallback for the programs
-//!    the fresh tree has not rewritten yet: sh, compositor,
-//!    terminal (hello was rewritten 2026-12-20))
+//!    (this sandbox's old tree — a fallback only; every
+//!    program is fresh-tree now: hello 2026-12-20,
+//!    sh + compositor + terminal 2026-12-22)
 //!
 //! The order matters: the old tree still has a stale `init`
 //! binary (its hardcoded 4-service list, no seat, no
@@ -88,9 +88,10 @@ fn main() {
         //    workspace target dir, then a standalone
         //    (non-workspace) build's own target dir.
         // 2/3. The old tree (Joel's box via RUSTV_USERSPACE_DIR,
-        //    then this sandbox) — the fallback for the programs
-        //    the fresh tree has not rewritten yet (hello, sh,
-        //    compositor, terminal).
+        //    then this sandbox) — fallback only; all programs
+        //    are fresh-tree (terminal last, 2026-12-22), so a
+        //    hit here means the fresh userspace was not built
+        //    first (scripts/build-ordered.sh).
         let mut candidates = vec![
             PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
                 .join("..")

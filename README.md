@@ -76,7 +76,7 @@ rustv-fresh/
       ...               blk, devices, elf, fs, gpu, handles, input, ipc,
                         names, partition, rustfs, surfaces, syscall,
                         tasks, userspace, vinput
-  userspace/            proto, rt, init, seat, initctl, net
+  userspace/            proto, rt, init, seat, initctl, net, hello, sh
   run-qemu.sh           build + boot (QEMU on Joel's box, rv64-emu in the sandbox)
   PLAN.md               milestone roadmap M1–M8
   HAL-DESIGN.md         HAL split design + trust boundary
@@ -140,11 +140,57 @@ em-dash in the hello line shows as `���` in the sandbox
 capture — a terminal-encoding artifact; it printed correctly
 on Joel's QEMU in M1.)
 
+## Shell
+
+`userspace/sh` is the fresh-tree shell (rewritten 2026-12-22
+from the old ELF's recovered contract). All shell output
+goes through a sink seam (`rustv_sh::Sink`): fd 1 for the
+UART shell, the terminal's cell grid when the terminal
+embeds the shell in-process. Prompt `rustv> `, banner
+`rustv shell (fresh) …` so a boot can confirm the fresh
+shell shadowed any old-tree ELF in the embed lookup.
+Builtins: help, echo, uptime, uname (`riscv64` — the old
+ELF's `x86_64` was a bug), clear, exit, msg, ls, cat,
+write, ping (M8 net syscalls), input, rect (static 256 KiB
+pixel buffer — a full surface does not fit the 64 KiB user
+heap), fault. The main loop polls stdin + mailbox and
+yields; async `ipc:` lines redraw the prompt and the
+half-typed line. Sandbox boot proof (rv64-emu release,
+drip-fed stdin, disk copy): banner/prompt, `ipc: hello
+from pid 5`, help/uptime/uname/echo, sorted `ls`,
+`cat /hello.txt`, `write`+`cat`+`ls` selftest round-trip,
+`ping` → `ping: no network device`, `rect` → surface 1,
+`msg 3 initctl status` round-trip, `input` timeout,
+backspace/Ctrl-C editing, `exit` → init restart → prompt
+back. One finding: `fault` does **not** fault today — the
+kernel still runs one shared page-table root, so reading
+hello's slot succeeds and the shell prints the
+`no fault (shared table, no isolation)` fallback. Per-task
+page tables are the kernel work that makes `fault` kill
+only the shell; the builtin is already the proof harness
+for it. On-box QEMU proof is still owed, as with every
+sandbox boot.
+
+## Compositor
+
+`userspace/compositor` + shared `userspace/fb` are the
+fresh-tree compositor (rewritten 2026-12-22): fb takeover
+with stay-alive retry (no exit/restart loop when
+display-less), 1024x768 staging, client surfaces drawn
+z-ordered, task panel (scale-2 bold text, focused task
+green + `*`), mouse pointer, click-to-focus. Frame is
+recomposed/blitted only on change. Sandbox QEMU proof
+(headless virtio-gpu, screendump): panel lists
+init/seat/net/compositor/sh, sh `rect` surface drawn at
+exact geometry, pointer visible; first frame ~420 ms.
+On-box GTK proof still owed — nobody has seen it on a
+real screen yet.
+
 ## Gate (every milestone, full gate, not just changed code)
 
 ```sh
 scripts/gate-diag.sh        # fmt, tests plain + diag, clippy host +
-                            # target, plain + diag builds (230/230)
+                            # target, plain + diag builds (267/267)
 ./run-qemu.sh               # boot to the milestone's target state
 ```
 

@@ -9,6 +9,10 @@ members = [
     "userspace/initctl",
     "userspace/net",
     "userspace/hello",
+    "userspace/sh",
+    "userspace/fb",
+    "userspace/compositor",
+    "userspace/terminal",
 ]
 # The manifest compiler is a host tool with its own workspace
 # (it uses std + files; it cannot build for the riscv64

@@ -769,3 +769,36 @@ two lines of development:
   merges back to `main` and pushes. The diag instrumentation
   stays feature-off in normal builds; per Process, a push
   wants a clean tree and Joel's approval.
+
+## Addendum (2026-12-22) — sh rewritten in the fresh tree
+
+`userspace/sh` (base `0x8400_0000`, hello's crate shape)
+replaces the old-tree shell ELF; compositor/terminal are
+the only old-tree programs left. Contract recovered from
+the old ELF's strings (scope:
+`proactivity/rustv-sh-rewrite/PLAN.md`): fourteen builtins,
+`rustv> ` prompt, `ipc:` mailbox lines with prompt redraw,
+errno-name errors. Proto gained SYS_OPEN/SYS_CLOSE, open
+flags, the missing errnos + `errno_name`, `FS_IO_MAX`, and
+`pack_surface_geom`; rt gained `read`/`open`/`close`/
+`surface_submit`. Deliberate changes: `uname` says
+`riscv64` (old ELF said `x86_64`), `ping` uses the M8 net
+syscalls (old SYS_PING is a kernel no-op), the shell
+registers its name, and the banner says `(fresh)` so a
+boot confirms which shell embedded. Gate 247/247 host
+tests (sh 10, proto 9, rt 5), clippy clean on the touched
+crates (8 pre-existing kernel warnings unchanged), ordered
+build embeds fresh sh (only compositor/terminal missing in
+the sandbox). Sandbox boot (rv64-emu release, drip-fed
+stdin, disk copy — the image itself untouched): banner,
+prompt, `ipc: hello from pid 5`, help/uptime/uname/echo,
+sorted ls, cat /hello.txt, write/cat/ls selftest, ping
+no-device, rect surface 1 + unknown-color line, msg
+initctl status round-trip, input timeout, backspace and
+Ctrl-C editing, exit → init restart (pid 8) → prompt back.
+Finding: `fault` reads hello's slot successfully
+(`0x65a26502`) and prints the no-isolation fallback — the
+kernel's page-table root is still shared, so per-task
+isolation is unproven kernel work, not a shell bug; the
+builtin is the ready-made proof for when it lands.
+On-box QEMU proof owed. Local only, unpushed.

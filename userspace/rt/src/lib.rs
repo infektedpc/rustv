@@ -490,7 +490,12 @@ pub fn exit(code: i32) -> ! {
 /// `write(fd, buf, len)` — the byte count written, or a
 /// negative errno.
 pub fn write(fd: i32, buf: &[u8]) -> i64 {
-    sys3(proto::SYS_WRITE, fd as u64, buf.as_ptr() as u64, buf.len() as u64)
+    sys3(
+        proto::SYS_WRITE,
+        fd as u64,
+        buf.as_ptr() as u64,
+        buf.len() as u64,
+    )
 }
 
 /// Write `s` to stdout (fd 1). The kernel's `write` ignores
@@ -498,6 +503,67 @@ pub fn write(fd: i32, buf: &[u8]) -> i64 {
 /// console), so fd 1 is the convention.
 pub fn print(s: &str) {
     let _ = write(1, s.as_bytes());
+}
+
+/// `read(fd, buf)` — the byte count read, 0 at EOF, or a
+/// negative errno. Fd 0 is the UART stdin queue:
+/// non-blocking, `-EAGAIN` when empty (the shell polls and
+/// yields; there is no blocking-read syscall). Fds 3 and up
+/// stream an open file or directory, at most
+/// `proto::FS_IO_MAX` bytes per call; a directory read
+/// returns one `"name\n"` / `"name/\n"` entry per call.
+pub fn read(fd: i32, buf: &mut [u8]) -> i64 {
+    sys3(
+        proto::SYS_READ,
+        fd as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    )
+}
+
+/// `open(path, flags)` — the new fd (3 and up), or a
+/// negative errno. Flags are the `proto::O_*` constants. The
+/// wrapper owns the NUL termination (the kernel reads the
+/// path until NUL, at most 255 bytes); a longer path is
+/// `-E2BIG` here rather than silently truncated to a
+/// different file, and an interior NUL is `-EINVAL`.
+pub fn open(path: &str, flags: u32) -> i64 {
+    if path.len() > 255 {
+        return -proto::E2BIG;
+    }
+    if path.as_bytes().contains(&0) {
+        return -proto::EINVAL;
+    }
+    let mut buf = [0u8; 256];
+    buf[..path.len()].copy_from_slice(path.as_bytes());
+    buf[path.len()] = 0;
+    sys2(proto::SYS_OPEN, buf.as_ptr() as u64, flags as u64)
+}
+
+/// `close(fd)` — 0, or `-EBADF` for an unopened fd (fds
+/// 0/1/2 are never in the table, so closing one is `-EBADF`
+/// too).
+pub fn close(fd: i32) -> i64 {
+    sys1(proto::SYS_CLOSE, fd as u64)
+}
+
+/// `surface_submit(id, packed_geom, pixels)` — hand the
+/// kernel a solid surface for the compositor. `id` 0
+/// allocates (the new id is returned); a nonzero id updates
+/// the caller's own surface. `packed_geom` comes from
+/// `proto::pack_surface_geom`; `pixels` is B8G8R8X8,
+/// `w * h * 4` bytes, w/h at most 256. No GPU handle is
+/// needed to submit (only takeover/blit are gated), and
+/// without a compositor the surface still lands in the
+/// kernel's 8-slot table — a full table is `-ENOSPC`, an
+/// oversize geometry `-EFBIG`.
+pub fn surface_submit(id: u32, packed_geom: u64, pixels: &[u8]) -> i64 {
+    sys3(
+        proto::SYS_SURFACE_SUBMIT,
+        id as u64,
+        packed_geom,
+        pixels.as_ptr() as u64,
+    )
 }
 
 /// `yield()` — give up the rest of the quantum.
@@ -562,7 +628,11 @@ pub fn msg_send(dst: u32, buf: &[u8]) -> i64 {
 /// payload into `buf`, return its length (or a negative
 /// errno). The raw path: the envelope is stripped.
 pub fn msg_recv(buf: &mut [u8]) -> i64 {
-    sys2(proto::SYS_MSG_RECV, buf.as_mut_ptr() as u64, buf.len() as u64)
+    sys2(
+        proto::SYS_MSG_RECV,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    )
 }
 
 /// `msg_try_recv(buf)` — like `msg_recv` but `-EAGAIN` when
@@ -694,6 +764,56 @@ pub fn focus_set(pid: u32) -> i64 {
     sys1(proto::SYS_FOCUS_SET, pid as u64)
 }
 
+/// `fb_blit(pixels, packed_rect)` — copy a B8G8R8X8 rect
+/// (caller stride == w, `packed_rect` from
+/// `proto::pack_blit_rect`) into the display at (x, y).
+/// Compositor-only (`-EPERM` for anyone else), `-ENOSYS`
+/// with no display, `-EINVAL` for a short buffer or an
+/// off-screen/oversize rect.
+pub fn fb_blit(pixels: &[u8], packed_rect: u64) -> i64 {
+    sys3(
+        proto::SYS_FB_BLIT,
+        pixels.as_ptr() as u64,
+        pixels.len() as u64,
+        packed_rect,
+    )
+}
+
+/// `surface_destroy(id)` — free the caller's own surface.
+/// `-EPERM` for another task's, `-ESRCH` for an unknown id.
+pub fn surface_destroy(id: u32) -> i64 {
+    sys1(proto::SYS_SURFACE_DESTROY, id as u64)
+}
+
+/// `surface_read(id, buf)` — header (32 B, see
+/// `proto::parse_surface_header`) plus pixels into `buf`;
+/// returns total bytes. An empty `buf` probes: it returns
+/// the total needed and copies nothing — but pass a real
+/// buffer's `&mut buf[..0]`, not `&mut []`: a dangling
+/// empty-slice pointer fails the kernel's buffer check
+/// (`-EFAULT`) before the probe is seen. Compositor-only
+/// (`-EPERM`), `-ESRCH` unknown id, `-EINVAL` short buffer.
+pub fn surface_read(id: u32, buf: &mut [u8]) -> i64 {
+    sys3(
+        proto::SYS_SURFACE_READ,
+        id as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    )
+}
+
+/// `task_list(buf)` — fill `buf` with 24 B entries (pid
+/// u64 plus name[16], see `proto::parse_task_entry`); returns
+/// the entry count, not the byte count. A buffer holding no
+/// whole entry returns 0.
+pub fn task_list(buf: &mut [u8]) -> i64 {
+    sys2(
+        proto::SYS_TASK_LIST,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,5 +867,37 @@ mod tests {
         // returns -ENOSYS instead of trapping.
         assert_eq!(sys0(proto::SYS_GETPID), -38);
         assert_eq!(sys0(proto::SYS_UPTIME), -38);
+    }
+
+    #[test]
+    fn fs_and_surface_wrappers_are_enosys_on_the_host() {
+        // The sh wrappers ride the same host stub: no kernel,
+        // no trap, just -ENOSYS (the two argument checks in
+        // `open` run before the syscall, so they answer even
+        // here).
+        let mut buf = [0u8; 16];
+        assert_eq!(read(0, &mut buf), -proto::ENOSYS);
+        assert_eq!(open("/hello.txt", proto::O_RDONLY), -proto::ENOSYS);
+        assert_eq!(close(3), -proto::ENOSYS);
+        assert_eq!(
+            surface_submit(0, proto::pack_surface_geom(0, 0, 1, 1, 0), &[0; 4]),
+            -proto::ENOSYS
+        );
+        let long = alloc::string::String::from_utf8(alloc::vec![b'a'; 256]).unwrap();
+        assert_eq!(open(&long, proto::O_RDONLY), -proto::E2BIG);
+        assert_eq!(open("/a\0b", proto::O_RDONLY), -proto::EINVAL);
+    }
+
+    #[test]
+    fn display_wrappers_are_enosys_on_the_host() {
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            fb_blit(&[0; 4], proto::pack_blit_rect(0, 0, 1, 1)),
+            -proto::ENOSYS
+        );
+        assert_eq!(surface_destroy(1), -proto::ENOSYS);
+        assert_eq!(surface_read(1, &mut buf), -proto::ENOSYS);
+        assert_eq!(surface_read(1, &mut []), -proto::ENOSYS);
+        assert_eq!(task_list(&mut buf), -proto::ENOSYS);
     }
 }

@@ -14,7 +14,7 @@
 #   1. manifest-gen (the host tool — it cannot build for the
 #      riscv64 bare-metal target, so it has its own workspace)
 #   2. the userspace programs for riscv64 (seat, initctl, init,
-#      net, hello) — init's build.rs runs manifest-gen on services.toml
+#      net, hello, sh, compositor, terminal) — init's build.rs runs manifest-gen on services.toml
 #   3. the kernel for riscv64 (embeds the userspace ELFs)
 #   4. report sizes + SHAs
 #
@@ -40,8 +40,8 @@ EMU_TARGET="riscv64gc-unknown-none-elf"
 echo "== 1/3 manifest-gen (host tool)"
 cargo build --manifest-path tools/manifest-gen/Cargo.toml
 
-echo "== 2/3 userspace programs (seat, initctl, init, net, hello) for $EMU_TARGET"
-cargo build --target "$EMU_TARGET" -p rustv-seat -p rustv-initctl -p rustv-init -p rustv-net -p rustv-hello
+echo "== 2/3 userspace programs (seat, initctl, init, net, hello, sh, compositor, terminal) for $EMU_TARGET"
+cargo build --target "$EMU_TARGET" -p rustv-seat -p rustv-initctl -p rustv-init -p rustv-net -p rustv-hello -p rustv-sh -p rustv-compositor -p rustv-terminal
 
 echo "== 3/3 kernel for $EMU_TARGET (embeds the userspace ELFs)"
 cargo build --target "$EMU_TARGET" -p rustv-fresh-kernel
@@ -53,7 +53,7 @@ echo "== built builds/$NAME"
 ls -la "builds/$NAME"
 sha256sum "builds/$NAME"
 echo "== userspace ELFs embedded (sizes; workspace target dir)"
-for p in seat initctl init net hello; do
+for p in seat initctl init net hello sh compositor terminal; do
     f="target/$EMU_TARGET/debug/$p"
     if [ -f "$f" ]; then
         echo "  $p: $(stat -c%s "$f") bytes"
@@ -61,4 +61,3 @@ for p in seat initctl init net hello; do
         echo "  $p: MISSING (kernel will boot without it)"
     fi
 done
-echo "  sh/compositor/terminal: old-tree ELFs (see kernel build log)"
