@@ -154,6 +154,32 @@ pub fn focus_pid() -> u32 {
     DISPLAY.lock().focus_pid
 }
 
+/// Display-state cleanup on task death (called from
+/// `move_to_dead`, alongside `unregister_task` and
+/// `names::unregister_pid`): clear the takeover and the focus
+/// when the dead pid owned them, and free every surface it
+/// owned. Without this a restarted compositor (new pid) gets
+/// `-EBUSY` from `fb_takeover` forever, a restarted terminal
+/// leaks a pool slot per restart (8 = pool full, `-ENOSPC`),
+/// and stale focus routes keys to a dead pid. Idempotent:
+/// a pid that owned nothing changes nothing. Freeing the
+/// pixel `Vec`s under the lock matches `surface_destroy`;
+/// the heap lock is a leaf and never takes this one.
+pub fn on_task_death(pid: u32) {
+    let mut display = DISPLAY.lock();
+    if display.takeover_pid == Some(pid) {
+        display.takeover_pid = None;
+    }
+    if display.focus_pid == pid {
+        display.focus_pid = 0;
+    }
+    for slot in display.surfaces.iter_mut() {
+        if slot.as_ref().is_some_and(|s| s.owner == pid) {
+            *slot = None;
+        }
+    }
+}
+
 /// `fb_takeover()` for `pid`: 0 on success (idempotent
 /// re-takeover by the same pid), `-EBUSY` for a second
 /// compositor, `-ENOSYS` with no display.
@@ -499,6 +525,65 @@ mod tests {
     fn task_list_returns_zero_for_an_empty_buffer() {
         let mut buf = [0u8; 10];
         assert_eq!(task_list(&mut buf), 0);
+    }
+
+    /// Task-death cleanup: a dead compositor's takeover and
+    /// focus clear and its surfaces free, so the restarted
+    /// compositor (new pid) is not `-EBUSY` forever; other
+    /// tasks' surfaces and a live takeover survive an
+    /// unrelated death; a second cleanup is a no-op.
+    #[test]
+    fn on_task_death_clears_takeover_focus_and_owned_surfaces() {
+        let _g = TEST_LOCK.lock();
+        let px = [0u8; 4];
+        let geom = pack_surface_geom(0, 0, 1, 1, 0);
+        // Compositor pid 6 (taken over, focused) owns a
+        // surface; terminal pid 7 owns another.
+        let comp_id = surface_submit(6, 0, geom, &px).unwrap();
+        let term_id = surface_submit(7, 0, geom, &px).unwrap();
+        {
+            let mut d = DISPLAY.lock();
+            d.takeover_pid = Some(6);
+            d.focus_pid = 6;
+        }
+        // An unrelated death changes nothing.
+        on_task_death(99);
+        assert_eq!(takeover_pid(), Some(6));
+        assert_eq!(focus_pid(), 6);
+        // The compositor dies: takeover + focus clear, its
+        // surface frees, the terminal's survives.
+        on_task_death(6);
+        assert_eq!(takeover_pid(), None);
+        assert_eq!(focus_pid(), 0);
+        // Freed slot is reusable by the restarted compositor
+        // (new pid 8) and reads back as its own.
+        let new_id = surface_submit(8, 0, geom, &px).unwrap();
+        assert_eq!(new_id, comp_id);
+        // Terminal surface untouched: owner-only update works.
+        assert_eq!(surface_submit(7, term_id, geom, &px), Ok(term_id));
+        // Idempotent: dying again changes nothing.
+        on_task_death(6);
+        assert_eq!(surface_submit(8, new_id, geom, &px), Ok(new_id));
+        // Clean up before asserting further state.
+        surface_destroy(8, new_id).unwrap();
+        surface_destroy(7, term_id).unwrap();
+    }
+
+    /// A dead focused terminal clears focus (keys back to any
+    /// poller) without touching a live compositor's takeover.
+    #[test]
+    fn on_task_death_of_focused_terminal_keeps_takeover() {
+        let _g = TEST_LOCK.lock();
+        {
+            let mut d = DISPLAY.lock();
+            d.takeover_pid = Some(6);
+            d.focus_pid = 7;
+        }
+        on_task_death(7);
+        let (takeover, focus) = (takeover_pid(), focus_pid());
+        set_takeover_for_test(None);
+        assert_eq!(takeover, Some(6));
+        assert_eq!(focus, 0);
     }
 
     #[test]

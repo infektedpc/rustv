@@ -393,6 +393,11 @@ impl Scheduler {
         unregister_task(pid);
         // The name aliases go away with it (M6, R2).
         crate::names::unregister_pid(pid);
+        // Display state goes away with it: takeover/focus
+        // cleared if owned, owned surfaces freed, so a
+        // restarted compositor/terminal is not locked out
+        // (`-EBUSY` forever / pool leak).
+        crate::surfaces::on_task_death(pid);
         self.dead.push(task);
     }
 
