@@ -23,9 +23,13 @@
 //!   black. Scale 2 would be 16×8 cells — `help` unusable;
 //!   the surface bound (256 px/side) is the kernel's, so
 //!   bigger text needs a multi-surface window, a separate
-//!   scoped step. Long lines wrap (not truncate); there
-//!   is no scrollback, so `help`'s head scrolls off the
-//!   16-row grid (its tail + prompt stay visible).
+//!   scoped step. Long lines wrap (not truncate).
+//!   Scrollback (2026-12-23): rows that scroll off the
+//!   16-row grid are kept (128 rows); PgUp/PgDn page
+//!   through them, so `help`'s head is reachable again.
+//!   Typing snaps back to the live bottom; output while
+//!   scrolled back keeps the view anchored; `clear`
+//!   purges scrollback with the grid.
 //! - It registers its name and sends `ready terminal` to
 //!   init (nothing waits on it; correct anyway), and the
 //!   UART banner + window banner say `(fresh)`, so a first
@@ -51,8 +55,10 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use core::cell::UnsafeCell;
 use rustv_fb::{pack, Framebuffer};
 use rustv_proto as proto;
@@ -70,6 +76,10 @@ pub const SURFACE_Z: u32 = 2;
 /// Cell grid: 256 px / 8 px glyphs, 256 px / 16 px rows.
 pub const COLS: usize = 32;
 pub const ROWS: usize = 16;
+
+/// Rows of scrollback kept above the live grid (4 KiB of
+/// cells). PgUp/PgDn page through them a screen at a time.
+pub const SCROLLBACK_ROWS: usize = 128;
 
 const BG: [u8; 4] = pack(0, 0, 0);
 const FG: [u8; 4] = pack(255, 255, 255);
@@ -106,9 +116,22 @@ enum EscState {
 /// actually sends (`ESC[2J` clear, `ESC[H` home, `ESC[K`
 /// erase-to-end-of-line). Everything else is swallowed,
 /// never rendered as garbage. Lines wrap; the grid
-/// scrolls at the bottom.
+/// scrolls at the bottom, and scrolled-off rows land in
+/// a [`SCROLLBACK_ROWS`]-row ring the view can page back
+/// through ([`TermScreen::page_up`]/`page_down`).
 pub struct TermScreen {
     cells: [u8; COLS * ROWS],
+    /// Ring of scrolled-off rows; `hist_head` is the
+    /// oldest row, `hist_len` rows are valid. Boxed:
+    /// 4 KiB inline overflowed the 16 KiB user stack
+    /// when `Terminal` moved by value in debug builds
+    /// (sandbox boot fault, 2026-12-23).
+    history: Box<[[u8; COLS]]>,
+    hist_head: usize,
+    hist_len: usize,
+    /// Rows the view is scrolled back from the live
+    /// bottom (0 = live). Never exceeds `hist_len`.
+    view_offset: usize,
     cx: usize,
     cy: usize,
     esc: EscState,
@@ -121,12 +144,54 @@ impl Default for TermScreen {
 }
 
 impl TermScreen {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             cells: [b' '; COLS * ROWS],
+            history: vec![[b' '; COLS]; SCROLLBACK_ROWS].into_boxed_slice(),
+            hist_head: 0,
+            hist_len: 0,
+            view_offset: 0,
             cx: 0,
             cy: 0,
             esc: EscState::Normal,
+        }
+    }
+
+    /// Rows currently in scrollback.
+    pub fn scrollback_len(&self) -> usize {
+        self.hist_len
+    }
+
+    /// Rows the view is scrolled back (0 = live bottom).
+    pub fn view_offset(&self) -> usize {
+        self.view_offset
+    }
+
+    /// Page the view one screen toward older output,
+    /// clamped at the oldest scrollback row.
+    pub fn page_up(&mut self) {
+        self.view_offset = (self.view_offset + ROWS).min(self.hist_len);
+    }
+
+    /// Page the view one screen toward the live bottom.
+    pub fn page_down(&mut self) {
+        self.view_offset = self.view_offset.saturating_sub(ROWS);
+    }
+
+    /// Snap the view to the live bottom (typing does).
+    pub fn scroll_to_bottom(&mut self) {
+        self.view_offset = 0;
+    }
+
+    /// The row shown at view row `row`: history rows
+    /// first, then the live grid, shifted by the offset.
+    fn view_row(&self, row: usize) -> &[u8] {
+        let idx = self.hist_len + row - self.view_offset;
+        if idx < self.hist_len {
+            &self.history[(self.hist_head + idx) % SCROLLBACK_ROWS]
+        } else {
+            let live = idx - self.hist_len;
+            &self.cells[live * COLS..(live + 1) * COLS]
         }
     }
 
@@ -136,13 +201,14 @@ impl TermScreen {
         (self.cx, self.cy)
     }
 
-    /// The grid as text: rows right-trimmed, joined with
-    /// `\n`. For tests and debugging; the window renders
-    /// pixels, not this.
+    /// The visible view as text: rows right-trimmed,
+    /// joined with `\n` (scrollback rows when paged
+    /// back). For tests and debugging; the window
+    /// renders pixels, not this.
     pub fn text(&self) -> String {
         let mut s = String::new();
         for row in 0..ROWS {
-            let line = &self.cells[row * COLS..(row + 1) * COLS];
+            let line = self.view_row(row);
             let end = line.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
             s.push_str(&String::from_utf8_lossy(&line[..end]));
             if row + 1 < ROWS {
@@ -152,15 +218,34 @@ impl TermScreen {
         s
     }
 
+    /// Clear grid + scrollback, home the cursor, and
+    /// return the view to the live bottom.
     pub fn clear(&mut self) {
         self.cells = [b' '; COLS * ROWS];
+        self.hist_head = 0;
+        self.hist_len = 0;
+        self.view_offset = 0;
         self.cx = 0;
         self.cy = 0;
     }
 
     fn scroll_up(&mut self) {
+        // The top row leaves the grid into the ring;
+        // a full ring evicts its oldest row.
+        let slot = (self.hist_head + self.hist_len) % SCROLLBACK_ROWS;
+        self.history[slot].copy_from_slice(&self.cells[..COLS]);
+        if self.hist_len < SCROLLBACK_ROWS {
+            self.hist_len += 1;
+        } else {
+            self.hist_head = (self.hist_head + 1) % SCROLLBACK_ROWS;
+        }
         self.cells.copy_within(COLS.., 0);
         self.cells[(ROWS - 1) * COLS..].fill(b' ');
+        // Output while paged back keeps the view
+        // anchored on the same rows, not yanked down.
+        if self.view_offset > 0 {
+            self.view_offset = (self.view_offset + 1).min(self.hist_len);
+        }
     }
 
     fn newline(&mut self) {
@@ -211,7 +296,14 @@ impl TermScreen {
                         self.esc = EscState::Normal;
                         match byte {
                             b'J' if param == b'2' => {
+                                // The shell's `clear`: grid
+                                // and scrollback both go
+                                // (cursor homed by the
+                                // `ESC[H` that follows).
                                 self.cells = [b' '; COLS * ROWS];
+                                self.hist_head = 0;
+                                self.hist_len = 0;
+                                self.view_offset = 0;
                             }
                             b'H' => {
                                 self.cx = 0;
@@ -251,15 +343,19 @@ impl TermScreen {
         }
     }
 
-    /// Render the grid into a 256×256 B8G8R8X8 buffer:
-    /// white bold glyphs on black, cursor as a solid
-    /// block (inverted glyph when it sits on text).
+    /// Render the visible view into a 256×256 B8G8R8X8
+    /// buffer: white bold glyphs on black, cursor as a
+    /// solid block (inverted glyph when it sits on
+    /// text). Paged back, the cursor is hidden — it
+    /// lives on the live grid, not in history.
     pub fn render(&self, pixels: &mut [u8]) {
         let mut fb = Framebuffer::new(pixels, SURFACE_W, SURFACE_H);
         fb.fill(BG);
         for row in 0..ROWS {
-            let line = &self.cells[row * COLS..(row + 1) * COLS];
-            fb.draw_text(0, (row * 16) as i32, line, FG, 1);
+            fb.draw_text(0, (row * 16) as i32, self.view_row(row), FG, 1);
+        }
+        if self.view_offset > 0 {
+            return;
         }
         let cx = self.cx.min(COLS - 1);
         fb.fill_rect((cx * 8) as i32, (self.cy * 16) as i32, 8, 16, FG);
@@ -422,10 +518,12 @@ impl Keymap {
         if ev.value == 0 {
             return KeyBytes::EMPTY;
         }
-        // Navigation keys: escape sequences the line
-        // editor swallows whole today (no history yet —
-        // that contract is future work, and sending the
-        // real sequences keeps the seam honest).
+        // Navigation keys: escape sequences. PgUp/PgDn
+        // are intercepted by `Terminal` for scrollback;
+        // the rest the line editor swallows whole today
+        // (no history yet — that contract is future
+        // work, and sending the real sequences keeps
+        // the seam honest).
         match ev.code {
             103 => return KeyBytes::seq(b"\x1b[A"),  // up
             108 => return KeyBytes::seq(b"\x1b[B"),  // down
@@ -479,11 +577,27 @@ impl Keymap {
 // end to end — keyboard bytes in, shell output on screen).
 // ---------------------------------------------------------------------
 
+/// Outcome of matching one byte against PgUp/PgDn.
+enum Pending {
+    /// Partial sequence held in `pending`.
+    Held,
+    /// Complete PgUp/PgDn; the view paged.
+    Paged,
+    /// Not a paging sequence; replay held bytes.
+    Flush,
+}
+
 /// Screen + line editor + the embedded shell. The main
 /// loop owns syscalls; this owns what typing does.
 pub struct Terminal {
     pub screen: TermScreen,
     editor: LineEditor,
+    /// Bytes of a possible PgUp/PgDn sequence
+    /// (`ESC[5~`/`ESC[6~`) held back from the editor
+    /// until the sequence completes or mismatches —
+    /// key events can split across `feed_bytes` calls.
+    pending: [u8; 3],
+    pending_len: usize,
 }
 
 impl Default for Terminal {
@@ -497,6 +611,8 @@ impl Terminal {
         let mut term = Self {
             screen: TermScreen::new(),
             editor: LineEditor::new(),
+            pending: [0; 3],
+            pending_len: 0,
         };
         term.screen.write(BANNER.as_bytes());
         term.screen.write(rustv_sh::PROMPT.as_bytes());
@@ -505,40 +621,106 @@ impl Terminal {
 
     /// Feed input bytes (from the keymap) through the
     /// line editor, echoing to the screen and running
-    /// submitted lines in the embedded shell. Returns
-    /// `Some(code)` when the shell said `exit`.
+    /// submitted lines in the embedded shell. PgUp/PgDn
+    /// page the scrollback instead of reaching the
+    /// editor; any other input snaps the view back to
+    /// the live bottom first. Returns `Some(code)` when
+    /// the shell said `exit`.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> Option<i32> {
         for &byte in bytes {
-            match self.editor.feed(byte) {
-                Feed::Echo => self.screen.write(&[byte]),
-                Feed::Backspace => self.screen.write(b"\x08 \x08"),
-                // No speaker in a surface; a full line
-                // just refuses the byte.
-                Feed::Bell => {}
-                Feed::Interrupt => {
-                    self.screen.write(b"^C\n");
-                    self.screen.write(rustv_sh::PROMPT.as_bytes());
-                }
-                Feed::ClearLine => {
-                    self.screen.write(b"\r\x1b[K");
-                    let line = self.editor.prompt_line();
-                    self.screen.write(line.as_bytes());
-                }
-                Feed::Submit => {
-                    self.screen.write(b"\n");
-                    let line = String::from_utf8_lossy(self.editor.as_bytes()).into_owned();
-                    self.editor.clear();
-                    let screen = &mut self.screen;
-                    let flow = rustv_sh::run_line(line.trim(), &mut |b| screen.write(b));
-                    match flow {
-                        Flow::Exit(code) => return Some(code),
-                        Flow::Continue => {
-                            self.screen.write(rustv_sh::PROMPT.as_bytes());
+            if self.pending_len > 0 || byte == 0x1b {
+                match self.feed_pending(byte) {
+                    Pending::Held | Pending::Paged => continue,
+                    Pending::Flush => {
+                        // Not PgUp/PgDn: replay the held
+                        // bytes to the editor (it swallows
+                        // escape sequences whole), then
+                        // fall through with this byte.
+                        let held = self.pending;
+                        let held_len = self.pending_len;
+                        self.pending_len = 0;
+                        self.screen.scroll_to_bottom();
+                        for &b in &held[..held_len] {
+                            if let Some(code) = self.feed_editor(b) {
+                                return Some(code);
+                            }
+                        }
+                        if byte == 0x1b {
+                            // This ESC may itself start a
+                            // PgUp/PgDn sequence: hold it.
+                            self.pending = [0x1b, 0, 0];
+                            self.pending_len = 1;
+                            continue;
                         }
                     }
                 }
-                Feed::Ignored => {}
             }
+            self.screen.scroll_to_bottom();
+            if let Some(code) = self.feed_editor(byte) {
+                return Some(code);
+            }
+        }
+        None
+    }
+
+    /// Match `byte` against the PgUp/PgDn sequences,
+    /// holding partial matches in `pending`.
+    fn feed_pending(&mut self, byte: u8) -> Pending {
+        const PGUP: &[u8] = b"\x1b[5~";
+        const PGDN: &[u8] = b"\x1b[6~";
+        let mut cand = [0u8; 4];
+        cand[..self.pending_len].copy_from_slice(&self.pending[..self.pending_len]);
+        cand[self.pending_len] = byte;
+        let cand = &cand[..self.pending_len + 1];
+        if cand == PGUP {
+            self.pending_len = 0;
+            self.screen.page_up();
+            return Pending::Paged;
+        }
+        if cand == PGDN {
+            self.pending_len = 0;
+            self.screen.page_down();
+            return Pending::Paged;
+        }
+        if PGUP.starts_with(cand) || PGDN.starts_with(cand) {
+            self.pending[..cand.len()].copy_from_slice(cand);
+            self.pending_len = cand.len();
+            return Pending::Held;
+        }
+        Pending::Flush
+    }
+
+    /// One byte into the line editor + embedded shell.
+    fn feed_editor(&mut self, byte: u8) -> Option<i32> {
+        match self.editor.feed(byte) {
+            Feed::Echo => self.screen.write(&[byte]),
+            Feed::Backspace => self.screen.write(b"\x08 \x08"),
+            // No speaker in a surface; a full line
+            // just refuses the byte.
+            Feed::Bell => {}
+            Feed::Interrupt => {
+                self.screen.write(b"^C\n");
+                self.screen.write(rustv_sh::PROMPT.as_bytes());
+            }
+            Feed::ClearLine => {
+                self.screen.write(b"\r\x1b[K");
+                let line = self.editor.prompt_line();
+                self.screen.write(line.as_bytes());
+            }
+            Feed::Submit => {
+                self.screen.write(b"\n");
+                let line = String::from_utf8_lossy(self.editor.as_bytes()).into_owned();
+                self.editor.clear();
+                let screen = &mut self.screen;
+                let flow = rustv_sh::run_line(line.trim(), &mut |b| screen.write(b));
+                match flow {
+                    Flow::Exit(code) => return Some(code),
+                    Flow::Continue => {
+                        self.screen.write(rustv_sh::PROMPT.as_bytes());
+                    }
+                }
+            }
+            Feed::Ignored => {}
         }
         None
     }
@@ -888,10 +1070,10 @@ mod tests {
         let mut term = Terminal::new();
         assert_eq!(term.feed_bytes(b"help\n"), None);
         let text = term.screen.text();
-        // 16 rows: help's head scrolls off (no scrollback
-        // in the old contract either); the tail — rect,
-        // fault — and the prompt stay visible. Nothing is
-        // lost off the right edge: long lines wrap.
+        // 16 rows: help's head scrolls into scrollback;
+        // the tail — rect, fault — and the prompt stay
+        // visible live. Nothing is lost off the right
+        // edge: long lines wrap.
         for name in ["rect", "fault", "submit a"] {
             assert!(text.contains(name), "help tail shows {name}: {text}");
         }
@@ -899,6 +1081,117 @@ mod tests {
         // scrolled; the prompt is what the user acts on).
         let last = text.lines().rfind(|l| !l.is_empty()).unwrap();
         assert_eq!(last, "rustv>");
+    }
+
+    #[test]
+    fn scrollback_pages_clamps_and_evicts_oldest() {
+        let mut scr = TermScreen::new();
+        for i in 0..40 {
+            scr.write(format!("row{i}\n").as_bytes());
+        }
+        // 40 rows written, 15 live above the cursor row:
+        // the rest are in scrollback, none lost yet.
+        assert_eq!(scr.scrollback_len(), 25);
+        assert!(!scr.text().contains("row0\n"), "live: {}", scr.text());
+        scr.page_up();
+        assert_eq!(scr.view_offset(), ROWS);
+        assert!(scr.text().contains("row9\n"), "paged: {}", scr.text());
+        scr.page_up();
+        assert_eq!(scr.view_offset(), 25, "clamped at oldest");
+        assert!(scr.text().starts_with("row0\n"), "top: {}", scr.text());
+        scr.page_down();
+        scr.page_down();
+        assert_eq!(scr.view_offset(), 0, "clamped at live");
+        assert!(scr.text().contains("row39"));
+        // Ring eviction: far past capacity, oldest go,
+        // newest stay, length pins at the cap.
+        for i in 40..300 {
+            scr.write(format!("row{i}\n").as_bytes());
+        }
+        assert_eq!(scr.scrollback_len(), SCROLLBACK_ROWS);
+        scr.page_up();
+        scr.page_up();
+        scr.page_up();
+        scr.page_up();
+        scr.page_up();
+        scr.page_up();
+        scr.page_up();
+        scr.page_up();
+        assert_eq!(scr.view_offset(), SCROLLBACK_ROWS);
+        assert!(!scr.text().contains("row0\n"), "evicted: {}", scr.text());
+        assert!(
+            scr.text().contains("row157\n"),
+            "oldest kept: {}",
+            scr.text()
+        );
+    }
+
+    #[test]
+    fn scrollback_view_anchors_under_new_output() {
+        let mut scr = TermScreen::new();
+        for i in 0..40 {
+            scr.write(format!("row{i}\n").as_bytes());
+        }
+        scr.page_up();
+        let before = scr.text();
+        // Async output (an ipc: line) must not yank the
+        // paged-back view to different rows.
+        scr.write(b"ipc: hello\n");
+        assert_eq!(scr.text(), before);
+        assert_eq!(scr.view_offset(), ROWS + 1);
+        // Clear purges scrollback with the grid.
+        scr.write(b"\x1b[2J\x1b[H");
+        assert_eq!(scr.scrollback_len(), 0);
+        assert_eq!(scr.view_offset(), 0);
+        assert!(scr.text().trim().is_empty());
+    }
+
+    #[test]
+    fn pgup_pgdn_keys_page_and_typing_snaps_back() {
+        // End to end: help's head, scrolled off live, is
+        // reachable with PgUp; typing returns to live.
+        let mut term = Terminal::new();
+        let mut km = Keymap::new();
+        assert_eq!(term.feed_bytes(b"help\n"), None);
+        assert!(term.screen.scrollback_len() > 0);
+        assert!(!term.screen.text().contains("builtins:"));
+        let pgup = km.feed(key(104, 1));
+        assert_eq!(pgup.as_slice(), b"\x1b[5~");
+        assert_eq!(term.feed_bytes(pgup.as_slice()), None);
+        assert!(term.screen.view_offset() > 0);
+        assert!(
+            term.screen.text().contains("print th"),
+            "help middle: {}",
+            term.screen.text()
+        );
+        // A second PgUp (clamped) reaches the head.
+        assert_eq!(term.feed_bytes(pgup.as_slice()), None);
+        assert!(
+            term.screen.text().contains("builtins:"),
+            "help head: {}",
+            term.screen.text()
+        );
+        // PgDn back to the prompt.
+        let pgdn = km.feed(key(109, 1));
+        for _ in 0..3 {
+            assert_eq!(term.feed_bytes(pgdn.as_slice()), None);
+        }
+        assert_eq!(term.screen.view_offset(), 0);
+        // Split sequence across feed_bytes calls pages too.
+        assert_eq!(term.feed_bytes(b"\x1b["), None);
+        assert_eq!(term.feed_bytes(b"5~"), None);
+        assert!(term.screen.view_offset() > 0);
+        // Typing snaps to live and reaches the editor.
+        assert_eq!(term.feed_bytes(b"x"), None);
+        assert_eq!(term.screen.view_offset(), 0);
+        assert!(term.screen.text().contains("rustv> x"));
+        // Other escape sequences still reach the editor
+        // (swallowed there) and snap the view.
+        assert_eq!(term.feed_bytes(b"\x1b[5~"), None);
+        assert!(term.screen.view_offset() > 0);
+        assert_eq!(term.feed_bytes(b"\x1b[A"), None);
+        assert_eq!(term.screen.view_offset(), 0);
+        assert!(term.screen.text().contains("rustv> x"));
     }
 
     #[test]

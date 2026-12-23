@@ -12,9 +12,9 @@
 #      cleanup and the sh rewrite (2026-12-22) the rest,
 #      then the terminal rewrite + sh sink seam
 #      (2026-12-22) 9 more;
-#      tree expects 267/267 (kernel 150, hal 58, init 6,
+#      tree expects 270/270 (kernel 150, hal 58, init 6,
 #      initctl 2, net 4, proto 10, rt 6, seat 1, hello 2,
-#      sh 11, fb 4, compositor 5, terminal 8).
+#      sh 11, fb 4, compositor 5, terminal 11).
 #   3. cargo test --lib --features diag-m5 (host, diag on)
 #   4. cargo clippy --lib (host)
 #   5. cargo clippy --lib --target riscv64gc-unknown-none-elf

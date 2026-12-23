@@ -186,11 +186,24 @@ exact geometry, pointer visible; first frame ~420 ms.
 On-box GTK proof still owed — nobody has seen it on a
 real screen yet.
 
+## Terminal
+
+`userspace/terminal` embeds the shell in-process on a
+32×16 cell grid (256×256 surface at (640, 60), z 2).
+Scrollback (2026-12-23): rows scrolling off the grid are
+kept (128-row ring); PgUp/PgDn page through them — so
+`help`'s head is reachable — typing snaps back to the
+live bottom, output while paged back keeps the view
+anchored, and `clear` purges scrollback with the grid.
+Host-tested end to end (keyboard events in, shell output
+on screen); on-box GTK proof still owed with the
+compositor's.
+
 ## Gate (every milestone, full gate, not just changed code)
 
 ```sh
 scripts/gate-diag.sh        # fmt, tests plain + diag, clippy host +
-                            # target, plain + diag builds (267/267)
+                            # target, plain + diag builds (270/270)
 ./run-qemu.sh               # boot to the milestone's target state
 ```
 
