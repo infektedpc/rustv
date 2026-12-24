@@ -3,7 +3,7 @@ name = "manifest-gen"
 version = "0.1.0"
 edition = "2021"
 description = "RustV M6 manifest compiler (host tool): reads services.toml, validates it, and writes the postcard blob the kernel embeds for PID 1."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 # Its own workspace: this tool uses std + files and cannot
 # build for the riscv64 bare-metal target, so it must not be

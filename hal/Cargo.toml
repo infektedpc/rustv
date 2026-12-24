@@ -3,7 +3,7 @@ name = "rustv-hal"
 version = "0.1.0"
 edition = "2021"
 description = "RustV hardware abstraction layer: all unsafe kernel code lives here, behind safe APIs (see HAL-DESIGN.md)"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustv_hal"

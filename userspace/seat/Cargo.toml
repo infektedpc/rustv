@@ -3,7 +3,7 @@ name = "rustv-seat"
 version = "0.1.0"
 edition = "2021"
 description = "RustV M6 seat-manager: holds the GPU/input grant authority, grants derived handles to the compositor/terminal/shell, and performs session switches (generation bump + re-grant)."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustv_seat"

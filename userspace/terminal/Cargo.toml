@@ -3,7 +3,7 @@ name = "rustv-terminal"
 version = "0.1.0"
 edition = "2021"
 description = "RustV terminal: graphical shell window (256x256 surface at 640,60, z 2) embedding rustv-sh in-process through its output sink seam, evdev keymap input, cell-grid screen rendered with rustv-fb. Fresh-tree rewrite of the old-tree terminal (2026-12-22); contract recovered from the old ELF + kernel surfaces code (see proactivity/rustv-compositor-terminal/PLAN.md)."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustv_terminal"

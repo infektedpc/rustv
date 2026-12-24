@@ -3,7 +3,7 @@ name = "rustv-fb"
 version = "0.1.0"
 edition = "2021"
 description = "RustV shared framebuffer helpers: B8G8R8X8 pixels, 8x16 bold glyphs with scale rendering, clipped rect/surface drawing. Fresh-tree rewrite of the old rustv_fb (2026-12-22), shared by compositor and terminal."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustv_fb"

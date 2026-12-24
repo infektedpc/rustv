@@ -3,7 +3,7 @@ name = "rustv-sh"
 version = "0.1.0"
 edition = "2021"
 description = "RustV shell: prompt, line editor, and the builtin set (help/echo/uptime/uname/clear/exit/msg/ls/cat/write/ping/input/rect/fault) over the RustV syscall surface via rustv-rt. Fresh-tree rewrite of the old-tree shell (2026-12-22); the old source is not in this sandbox, so the contract was recovered from the old ELF's strings (see proactivity/rustv-sh-rewrite/PLAN.md)."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustv_sh"

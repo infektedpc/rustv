@@ -3,7 +3,7 @@ name = "rustv-init"
 version = "0.1.0"
 edition = "2021"
 description = "RustV M6 PID 1: manifest-driven service supervisor (TOML -> postcard blob), named-mailbox initctl protocol, seat handoff. Never panics; a malformed manifest falls back to the built-in service list."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustv_init"

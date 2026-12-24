@@ -3,7 +3,7 @@ name = "rustv-fresh-kernel"
 version = "0.1.0"
 edition = "2021"
 description = "RustV — a fresh, pure Rust RISC-V 64 kernel (single workspace, no_std)"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 # The kernel is a library (all logic, unit-testable on the host) plus
 # a tiny binary that only holds `_start` and calls into the library.

@@ -3,7 +3,7 @@ name = "rustv-initctl"
 version = "0.1.0"
 edition = "2021"
 description = "RustV M6 initctl client: talks the structured IPC protocol to PID 1 (start/stop/restart/status/session-switch). Born with the InitControl capability; its first mailbox message is its command text, sent by init."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustv_initctl"

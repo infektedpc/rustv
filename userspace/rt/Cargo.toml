@@ -3,7 +3,7 @@ name = "rustv-rt"
 version = "0.1.0"
 edition = "2021"
 description = "RustV M6 minimal userspace runtime: _start, a free-list heap over the kernel-handed region, a panic handler that exits, and the raw ecall wrappers."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustv_rt"
