@@ -218,13 +218,20 @@ impl TermScreen {
         s
     }
 
-    /// Clear grid + scrollback, home the cursor, and
-    /// return the view to the live bottom.
-    pub fn clear(&mut self) {
+    /// Clear grid + scrollback and return the view to
+    /// the live bottom. Cursor untouched: `ESC[2J`
+    /// relies on the following `ESC[H` to home it.
+    fn clear_grid(&mut self) {
         self.cells = [b' '; COLS * ROWS];
         self.hist_head = 0;
         self.hist_len = 0;
         self.view_offset = 0;
+    }
+
+    /// Clear grid + scrollback, home the cursor, and
+    /// return the view to the live bottom.
+    pub fn clear(&mut self) {
+        self.clear_grid();
         self.cx = 0;
         self.cy = 0;
     }
@@ -300,10 +307,7 @@ impl TermScreen {
                                 // and scrollback both go
                                 // (cursor homed by the
                                 // `ESC[H` that follows).
-                                self.cells = [b' '; COLS * ROWS];
-                                self.hist_head = 0;
-                                self.hist_len = 0;
-                                self.view_offset = 0;
+                                self.clear_grid();
                             }
                             b'H' => {
                                 self.cx = 0;

@@ -239,27 +239,38 @@ static SCRATCH: Scratch = Scratch(UnsafeCell::new(
     [0; proto::SURFACE_HEADER_LEN + 256 * 256 * 4],
 ));
 
+/// Read surface `id` into `scratch`, returning its
+/// header and the end of its pixel bytes in the buffer
+/// (clamped to what the kernel actually returned).
+/// `None` when the surface is gone or unreadable —
+/// vanished mid-probe (owner died, kernel reaped) is a
+/// skip, not an error.
+fn read_surface(id: u32, scratch: &mut [u8]) -> Option<(proto::SurfaceHeader, usize)> {
+    // No zero-length probe: an empty slice's dangling
+    // pointer fails the kernel's buffer_ok (EFAULT), so
+    // read straight into the max-size scratch instead.
+    let n = rt::surface_read(id, scratch);
+    if n < proto::SURFACE_HEADER_LEN as i64 {
+        return None;
+    }
+    let header = proto::parse_surface_header(scratch)?;
+    let end = (proto::SURFACE_HEADER_LEN + header.pixel_len as usize).min(n as usize);
+    Some((header, end))
+}
+
 /// Probe ids 1..=8 and read each live surface into the
 /// scratch, returning the known set. Surfaces that vanish
 /// mid-probe (owner died, kernel reaped) are skipped.
 fn scan_surfaces() -> Vec<KnownSurface> {
     let mut known = Vec::new();
     for id in 1..=proto::MAX_SURFACES {
-        // No zero-length probe: an empty slice's dangling
-        // pointer fails the kernel's buffer_ok (EFAULT), so
-        // read straight into the max-size scratch instead.
         // SAFETY: single-threaded userspace; scratch is
         // only touched here and in the compose reader,
         // never re-entrantly.
         let scratch = unsafe { &mut *SCRATCH.0.get() };
-        let n = rt::surface_read(id, scratch);
-        if n < proto::SURFACE_HEADER_LEN as i64 {
-            continue;
-        }
-        let Some(header) = proto::parse_surface_header(scratch) else {
+        let Some((header, end)) = read_surface(id, scratch) else {
             continue;
         };
-        let end = (proto::SURFACE_HEADER_LEN + header.pixel_len as usize).min(n as usize);
         known.push(KnownSurface {
             header,
             hash: pixel_hash(&scratch[proto::SURFACE_HEADER_LEN..end]),
@@ -390,15 +401,9 @@ pub fn main() -> i32 {
                     pointer,
                     |fb, known| {
                         let scratch = unsafe { &mut *SCRATCH.0.get() };
-                        let n = rt::surface_read(known.header.id, scratch);
-                        if n < proto::SURFACE_HEADER_LEN as i64 {
-                            return;
-                        }
-                        let Some(header) = proto::parse_surface_header(scratch) else {
+                        let Some((header, end)) = read_surface(known.header.id, scratch) else {
                             return;
                         };
-                        let end =
-                            (proto::SURFACE_HEADER_LEN + header.pixel_len as usize).min(n as usize);
                         fb.draw_surface(
                             header.x as i32,
                             header.y as i32,
