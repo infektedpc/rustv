@@ -62,7 +62,7 @@ pub fn handle_trap(frame: &mut TrapFrame, hart: usize) {
                 // to Ready, then pick the next task.
                 tasks::yield_current(hart);
             }
-            9 => on_external(),
+            9 => on_external(hart),
             code => {
                 println!(
                     "riscv: FAULT unexpected interrupt code={} sepc={:#x}; halting",
@@ -99,7 +99,7 @@ pub fn handle_trap(frame: &mut TrapFrame, hart: usize) {
 /// source re-asserts, and no other source is enabled).
 /// (Moved here from `plic.rs` in phase 5: the register access
 /// lives in `rustv_hal::plic`, the dispatch stays in the kernel.)
-fn on_external() {
+fn on_external(hart: usize) {
     let irq = rustv_hal::plic::claim();
     if irq == 0 {
         return;
@@ -112,6 +112,18 @@ fn on_external() {
         crate::devices::on_virtio_irq(irq);
     }
     rustv_hal::plic::complete(irq);
+    // Input may have landed for a task blocked in
+    // `input_wait` on THIS hart: reschedule so it wakes now
+    // instead of at the next timer tick (the timer/IPI
+    // handlers' shape; interrupts are only taken from
+    // U-mode/idle, so no kernel lock is held here). A waiter
+    // on another hart wakes at its own next tick — its
+    // scheduler is never touched from here. Complete first:
+    // switching away with the IRQ still claimed would leave
+    // it uncompleted until this context resumes.
+    if !crate::vinput::queue_is_empty() || crate::input::pending() > 0 {
+        tasks::yield_current(hart);
+    }
 }
 
 /// The supervisor software interrupt (IPI) handler: clear the

@@ -160,6 +160,12 @@ pub enum TaskState {
     /// termination. Woken by `wake_expired_sleepers` at a
     /// scheduling point once the deadline passes.
     BlockedSleep,
+    /// Blocked in `input_wait` until `sleep_until_ms`
+    /// (uptime ms), a deliverable input event (or stdin
+    /// bytes, when `input_wait_stdin`), a mailbox delivery,
+    /// or termination. Woken by `wake_input_waiters` at a
+    /// scheduling point.
+    BlockedInput,
 }
 
 /// Maximum open files per task (fds 0/1/2 are stdin/stdout/
@@ -208,6 +214,11 @@ pub struct Task {
     /// `sleep_until` deadline (uptime ms) while
     /// `BlockedSleep`; 0 when not sleeping.
     pub sleep_until_ms: u64,
+    /// While `BlockedInput`: also wake when UART stdin
+    /// bytes are pending (the shell's wait; the compositor
+    /// and terminal leave it false so a byte only the shell
+    /// will read cannot spin them).
+    pub input_wait_stdin: bool,
     /// Exit code, once the task has exited.
     pub exit_code: Option<i32>,
 }
@@ -258,6 +269,7 @@ impl Task {
             handles: [None; crate::handles::MAX_HANDLES],
             fds: [None; MAX_FDS],
             sleep_until_ms: 0,
+            input_wait_stdin: false,
             exit_code: None,
         }
     }
@@ -293,7 +305,7 @@ pub enum ScheduleAction {
 /// on a hart and stays in that hart's scheduler until it exits.
 pub struct Scheduler {
     /// All live tasks on this hart (Ready, Running,
-    /// BlockedRecv, BlockedSleep).
+    /// BlockedRecv, BlockedSleep, BlockedInput).
     pub tasks: Vec<Task>,
     /// Pid of the running task, if any.
     pub current: Option<u32>,
@@ -402,6 +414,40 @@ impl Scheduler {
             if t.state == TaskState::BlockedSleep && now_ms >= t.sleep_until_ms {
                 t.state = TaskState::Ready;
                 t.sleep_until_ms = 0;
+                woke += 1;
+            }
+        }
+        woke
+    }
+
+    /// Wake every `BlockedInput` task whose deadline has
+    /// passed or whose input is ready (`ready(pid, stdin)`
+    /// — a deliverable event for that pid, or pending stdin
+    /// when the waiter asked for it): back to Ready, wait
+    /// fields cleared. Returns how many woke. Called at
+    /// every scheduling point (`schedule` / `exit_to`)
+    /// before `decide`, like `wake_expired_sleepers`: the
+    /// input IRQ may land on another hart (it only enqueues
+    /// the event — another hart's scheduler is never
+    /// touched), and this hart's next tick reaches
+    /// `schedule` within 10 ms; an IRQ on this hart
+    /// reschedules at once (`trap::on_external`). The
+    /// readiness test is a closure so the scheduler stays
+    /// free of the input queues and host tests can pin the
+    /// wake table without global state.
+    pub fn wake_input_waiters(
+        &mut self,
+        now_ms: u64,
+        ready: &dyn Fn(u32, bool) -> bool,
+    ) -> usize {
+        let mut woke = 0;
+        for t in &mut self.tasks {
+            if t.state == TaskState::BlockedInput
+                && (now_ms >= t.sleep_until_ms || ready(t.pid, t.input_wait_stdin))
+            {
+                t.state = TaskState::Ready;
+                t.sleep_until_ms = 0;
+                t.input_wait_stdin = false;
                 woke += 1;
             }
         }
@@ -773,6 +819,13 @@ pub fn schedule(hart: usize) {
     let s = scheduler(hart);
     s.reap_dead();
     s.wake_expired_sleepers(crate::timer::ticks_to_ms(crate::timer::ticks()));
+    s.wake_input_waiters(
+        crate::timer::ticks_to_ms(crate::timer::ticks()),
+        &|pid, stdin| {
+            crate::vinput::has_deliverable(pid)
+                || (stdin && crate::input::pending() > 0)
+        },
+    );
     // A task marked dying (`SYS_TERMINATE`) is terminated
     // here, on its OWN hart, at a scheduling point — the first
     // thing `schedule()` does, before `decide()` can re-select
@@ -862,6 +915,13 @@ pub fn schedule(hart: usize) {
 pub fn exit_to(hart: usize) -> ! {
     let s = scheduler(hart);
     s.wake_expired_sleepers(crate::timer::ticks_to_ms(crate::timer::ticks()));
+    s.wake_input_waiters(
+        crate::timer::ticks_to_ms(crate::timer::ticks()),
+        &|pid, stdin| {
+            crate::vinput::has_deliverable(pid)
+                || (stdin && crate::input::pending() > 0)
+        },
+    );
     let action = s.decide();
     match action {
         ScheduleAction::Stay => {
@@ -1018,6 +1078,40 @@ mod tests {
         // nobody new.
         assert_eq!(s.wake_expired_sleepers(1000), 0);
         assert_eq!(s.wake_expired_sleepers(5000), 1);
+    }
+
+    #[test]
+    fn wake_input_waiters_wakes_ready_stdin_and_due_only() {
+        let mut s = Scheduler::new();
+        let waiter = |pid: u32, stdin: bool| {
+            let mut t = test_task(pid);
+            t.state = TaskState::BlockedInput;
+            t.sleep_until_ms = 5000;
+            t.input_wait_stdin = stdin;
+            t
+        };
+        s.add_task(waiter(3, false)); // event-ready below
+        s.add_task(waiter(4, true)); // stdin-ready below
+        s.add_task(waiter(5, false)); // nothing ready, not due
+        let mut sleeper = test_task(6);
+        sleeper.state = TaskState::BlockedSleep;
+        sleeper.sleep_until_ms = 5000;
+        s.add_task(sleeper);
+        // pid 3 has a deliverable event; stdin is pending
+        // (only pid 4 asked for it). Pid 5 must NOT wake on
+        // stdin it did not ask for — that byte is the
+        // shell's, and waking on it would spin the waiter.
+        let ready = |pid: u32, stdin: bool| pid == 3 || (stdin && true);
+        assert_eq!(s.wake_input_waiters(1000, &ready), 2);
+        assert_eq!(s.task(3).unwrap().state, TaskState::Ready);
+        assert_eq!(s.task(3).unwrap().sleep_until_ms, 0);
+        assert_eq!(s.task(4).unwrap().state, TaskState::Ready);
+        assert!(!s.task(4).unwrap().input_wait_stdin);
+        assert_eq!(s.task(5).unwrap().state, TaskState::BlockedInput);
+        assert_eq!(s.task(6).unwrap().state, TaskState::BlockedSleep);
+        // Deadline wakes the rest (inclusive), idempotently.
+        assert_eq!(s.wake_input_waiters(5000, &|_, _| false), 1);
+        assert_eq!(s.wake_input_waiters(5000, &|_, _| false), 0);
     }
 
     #[test]

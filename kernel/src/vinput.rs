@@ -542,6 +542,16 @@ pub fn is_deliverable(ev: &InputEvent, pid: u32) -> bool {
     }
 }
 
+/// True when the head event is deliverable to `pid` —
+/// exactly what `poll(pid)` would return, without consuming
+/// it. The `input_wait` wake test: head-of-line semantics
+/// match `poll`, so a waiter never wakes for an event
+/// queued behind another task's.
+pub fn has_deliverable(pid: u32) -> bool {
+    let q = EVENT_QUEUE.lock();
+    matches!(q.front(), Some(ev) if is_deliverable(ev, pid))
+}
+
 /// `input_poll` for `pid`: the head event, when it is
 /// deliverable to `pid`. `None` when the queue is empty or the
 /// head event belongs to another pid (it stays queued).

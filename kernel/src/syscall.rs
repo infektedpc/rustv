@@ -100,6 +100,14 @@ pub const SYS_NET_DNS_POLL: u64 = 1025;
 /// deadline (`SYS_UPTIME` clock), woken early by a mailbox
 /// delivery or termination. The init poll loop's wait.
 pub const SYS_SLEEP_UNTIL: u64 = 1026;
+/// Input wait (2026-12-29): block until a deliverable input
+/// event, an uptime-ms deadline, a mailbox delivery, or
+/// termination — the compositor/terminal/shell idle wait
+/// that replaces their yield-poll. Flag bit 0 also wakes on
+/// pending UART stdin bytes (the shell).
+pub const SYS_INPUT_WAIT: u64 = 1027;
+/// `input_wait` flag: also wake on pending stdin bytes.
+pub const INPUT_WAIT_STDIN: u64 = 1;
 
 /// errno values returned as negative `a0` (old tree's numbers).
 pub const EPERM: i64 = 1;
@@ -250,6 +258,7 @@ pub fn handle_ecall(frame: &mut TrapFrame, hart: usize) {
         SYS_NET_DNS => do_net_dns(frame, hart, a0 as usize, a1 as usize, a2 as u32),
         SYS_NET_DNS_POLL => do_net_dns_poll(frame),
         SYS_SLEEP_UNTIL => do_sleep_until(frame, hart, a0),
+        SYS_INPUT_WAIT => do_input_wait(frame, hart, a0, a1),
         SYS_PING => {
             set_ret(frame, 0);
             advance(frame);
@@ -1192,6 +1201,84 @@ fn do_sleep_until(frame: &mut TrapFrame, hart: usize, deadline_ms: u64) {
     // return value was set before blocking; nothing to redo.
 }
 
+/// `input_wait(deadline_ms, flags)`: block until an input
+/// event deliverable to the caller is queued (returns 1,
+/// event NOT consumed — `input_poll` takes it), or the
+/// uptime-ms deadline passes / a message lands / stdin
+/// bytes pend (flag `INPUT_WAIT_STDIN`) / termination
+/// (returns 0; callers loop and re-check, the `sleep_until`
+/// shape). Already-ready input, queued mail, pending
+/// stdin (when flagged), or a past deadline return at once
+/// without blocking, so a caller can never sleep through
+/// work it already has. Same INPUT READ handle gate as
+/// `input_poll` (`-EPERM`); unknown flags are `-EINVAL`.
+/// Wake latency: an input IRQ on this hart reschedules
+/// immediately (`trap::on_external`); on another hart it
+/// only enqueues, and this hart's next timer tick (10 ms)
+/// runs the wake check in `schedule` — another hart's
+/// scheduler is never touched. Focus/takeover changes and
+/// session revokes likewise take effect at the next wake
+/// check or the deadline, whichever is first, so callers
+/// pass a bounded deadline (their next periodic work, or a
+/// heartbeat).
+fn do_input_wait(frame: &mut TrapFrame, hart: usize, deadline_ms: u64, flags: u64) {
+    if flags & !INPUT_WAIT_STDIN != 0 {
+        set_ret(frame, -EINVAL);
+        advance(frame);
+        return;
+    }
+    {
+        use crate::handles::*;
+        let handles = current_handles(hart);
+        if !has_right(&handles, OBJ_INPUT, RIGHT_READ, session_generation()) {
+            set_ret(frame, -EPERM);
+            advance(frame);
+            return;
+        }
+    }
+    // Drain first, like `input_poll`: covers a missed IRQ.
+    devices::drain_input();
+    let pid = current_pid(hart);
+    let want_stdin = flags & INPUT_WAIT_STDIN != 0;
+    let mail_queued = tasks::scheduler(hart)
+        .task(pid)
+        .is_some_and(|t| !t.mailbox.is_empty());
+    if vinput::has_deliverable(pid) {
+        set_ret(frame, 1);
+        advance(frame);
+        return;
+    }
+    if mail_queued
+        || (want_stdin && input::pending() > 0)
+        || deadline_ms <= timer::ticks_to_ms(timer::ticks())
+    {
+        set_ret(frame, 0);
+        advance(frame);
+        return;
+    }
+    {
+        let s = tasks::scheduler(hart);
+        let Some(t) = s.task_mut(pid) else {
+            set_ret(frame, -ESRCH);
+            advance(frame);
+            return;
+        };
+        t.state = TaskState::BlockedInput;
+        t.sleep_until_ms = deadline_ms;
+        t.input_wait_stdin = want_stdin;
+    } // scheduler borrow ends before the switch
+    set_ret(frame, 0);
+    advance(frame);
+    tasks::schedule(hart);
+    // Resumed: input ready, deadline, message, stdin, or
+    // dying (the next scheduling point terminates us).
+    // `sepc` already advanced; only the return value is
+    // still ours to set.
+    if vinput::has_deliverable(pid) {
+        set_ret(frame, 1);
+    }
+}
+
 /// The `MailboxMsg` wire envelope (M6, R4): `sender_pid` u32
 /// LE, `sender_caps` u32 LE, `len` u8, then the payload.
 /// Nine header bytes, fixed layout, no padding — the
@@ -1439,9 +1526,13 @@ fn do_terminate(frame: &mut TrapFrame, hart: usize, pid: u32) {
         return;
     };
     t.dying = true;
-    if t.state == TaskState::BlockedRecv || t.state == TaskState::BlockedSleep {
+    if t.state == TaskState::BlockedRecv
+        || t.state == TaskState::BlockedSleep
+        || t.state == TaskState::BlockedInput
+    {
         t.state = TaskState::Ready;
         t.sleep_until_ms = 0;
+        t.input_wait_stdin = false;
     }
     set_ret(frame, 0);
     advance(frame);
@@ -1535,6 +1626,8 @@ mod tests {
         assert_eq!(SYS_FOCUS_SET, 1011);
         assert_eq!(SYS_TASK_LIST, 1012);
         assert_eq!(SYS_SLEEP_UNTIL, 1026);
+        assert_eq!(SYS_INPUT_WAIT, 1027);
+        assert_eq!(INPUT_WAIT_STDIN, 1);
     }
 
     #[test]

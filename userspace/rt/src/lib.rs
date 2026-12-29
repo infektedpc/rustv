@@ -773,6 +773,28 @@ pub fn net_dns_poll() -> i64 {
     sys0(proto::SYS_NET_DNS_POLL)
 }
 
+/// `input_wait(deadline_ms, wake_on_stdin)` — block until
+/// an input event deliverable to this task is queued
+/// (returns 1; the event stays queued for `input_poll`), or
+/// the uptime-ms deadline passes / a message lands / stdin
+/// bytes pend (`wake_on_stdin`, the shell) / termination
+/// (returns 0). Loop and re-check, the `sleep_until` shape;
+/// pass a bounded deadline (next periodic work or a
+/// heartbeat). Needs a live INPUT READ handle (`-EPERM`);
+/// on a kernel without the syscall (or the host stub)
+/// `-ENOSYS`, so callers fall back to `yield_now`.
+pub fn input_wait(deadline_ms: u64, wake_on_stdin: bool) -> i64 {
+    sys2(
+        proto::SYS_INPUT_WAIT,
+        deadline_ms,
+        if wake_on_stdin {
+            proto::INPUT_WAIT_STDIN
+        } else {
+            0
+        },
+    )
+}
+
 /// `input_poll(buf)` — one input event into `buf`, 1 when
 /// delivered, `-EAGAIN` when the queue is empty. Needs a live
 /// INPUT READ handle (M6, R3).
@@ -901,6 +923,7 @@ mod tests {
         assert_eq!(sys0(proto::SYS_GETPID), -38);
         assert_eq!(sys0(proto::SYS_UPTIME), -38);
         assert_eq!(sleep_until(60_000), -proto::ENOSYS);
+        assert_eq!(input_wait(60_000, true), -proto::ENOSYS);
     }
 
     #[test]

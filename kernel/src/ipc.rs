@@ -91,10 +91,10 @@ pub enum DeliverErr {
 
 /// Push `msg` into `dst`'s mailbox on this hart (the owning
 /// hart — the caller must be running on `dst`'s home hart).
-/// Wakes the task when it was blocked in `msg_recv`, and
-/// when it was asleep in `sleep_until` (the timed wait ends
-/// early so the sleeper can handle the message — the one
-/// wake site for both, so neither can be forgotten).
+/// Wakes the task when it was blocked in `msg_recv`, asleep
+/// in `sleep_until`, or waiting in `input_wait` (the wait
+/// ends early so it can handle the message — the one wake
+/// site for all three, so none can be forgotten).
 pub fn deliver_local(dst: u32, msg: QueuedMsg, hart: usize) -> Result<usize, DeliverErr> {
     let len = msg.payload.len();
     let s = tasks::scheduler(hart);
@@ -105,12 +105,14 @@ pub fn deliver_local(dst: u32, msg: QueuedMsg, hart: usize) -> Result<usize, Del
         return Err(DeliverErr::Full);
     }
     let was_blocked = d.state == tasks::TaskState::BlockedRecv
-        || d.state == tasks::TaskState::BlockedSleep;
+        || d.state == tasks::TaskState::BlockedSleep
+        || d.state == tasks::TaskState::BlockedInput;
     d.mailbox.push_back(msg);
     tasks::note_mailbox_push(dst);
     if was_blocked {
         d.state = tasks::TaskState::Ready;
         d.sleep_until_ms = 0;
+        d.input_wait_stdin = false;
     }
     Ok(len)
 }

@@ -634,7 +634,7 @@ fn builtin_write(sink: Sink, line: &str, args: &[&str]) {
     }
 }
 
-/// `ping [ip]`: start the M8 ICMP echo, poll with yield
+/// `ping [ip]`: start the M8 ICMP echo, poll sleeping a tick
 /// until the round-trip, an errno, or a shell-side deadline
 /// (the kernel timeout is 5 s; the deadline only guards a
 /// kernel that never answers, so the prompt always comes
@@ -673,7 +673,11 @@ fn builtin_ping(sink: Sink, args: &[&str]) {
                     );
                     return;
                 }
-                rt::yield_now();
+                // Sleep one tick between polls (the net
+                // service's shape); errno degrades to yield.
+                if rt::sleep_until(rt::uptime().saturating_add(10)) < 0 {
+                    rt::yield_now();
+                }
             }
             r => {
                 if r == -proto::ENODEV {
@@ -714,7 +718,11 @@ fn builtin_input(sink: Sink, args: &[&str]) {
                 if rt::uptime() >= deadline {
                     break;
                 }
-                rt::yield_now();
+                // Block until an event lands or the window
+                // closes; errno degrades to yield.
+                if rt::input_wait(deadline, false) < 0 {
+                    rt::yield_now();
+                }
             }
             r if r < 0 => {
                 out(sink, &errno_line("input", r));
@@ -802,7 +810,7 @@ fn builtin_fault(sink: Sink) {
 }
 
 // ---------------------------------------------------------------------
-// The main loop: stdin + mailbox + yield.
+// The main loop: stdin + mailbox + input_wait.
 // ---------------------------------------------------------------------
 
 /// Drain the mailbox, printing each message as
@@ -832,10 +840,10 @@ pub fn drain_mailbox(editor: &LineEditor, sink: Sink) -> bool {
 }
 
 /// The shell: register the name, banner, prompt, then poll
-/// stdin and the mailbox, yielding every empty iteration
-/// (a missing yield spins a hart and starves co-resident
-/// tasks — the cross-project poll-audit pattern; init's
-/// loop is the model). Never returns except via `exit`.
+/// stdin and the mailbox, blocking in `input_wait` (stdin
+/// flag) when idle — the last yield-poll loop in userspace
+/// (init/net/compositor/terminal already block). Never
+/// returns except via `exit`.
 pub fn main() -> i32 {
     let _ = rt::register_name("sh");
     // The UART backend: shell output is fd 1, whole
@@ -891,7 +899,15 @@ pub fn main() -> i32 {
             _ => {}
         }
         if !did_work {
-            rt::yield_now();
+            // Block until stdin bytes / a deliverable input
+            // event / mail, or the 1 s heartbeat — no yield
+            // spin. Errno (old kernel, revoked INPUT
+            // handle) degrades to the old yield; stdin
+            // itself is not handle-gated, so the prompt
+            // keeps working either way.
+            if rt::input_wait(rt::uptime().saturating_add(1000), true) < 0 {
+                rt::yield_now();
+            }
         }
     }
 }

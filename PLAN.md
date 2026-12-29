@@ -1040,3 +1040,69 @@ on-box, same one boot as above, plus now: `msg 3 net
 status`/`ping`/`resolve` still answer promptly with net
 blocked idle, and initctl stop/start of net still works
 (terminate wakes the blocked recv).
+
+## Addendum (2026-12-29) — input_wait, local round
+
+One local round, no push (Joel's word + lock still owed),
+baseline gate first (8/8, 292/292). Held items untouched:
+sh `fault` isolation still needs Joel's go; sh's
+fourteen-builtin contract left alone (14 vs 15 still
+Joel's decision). No Linux kernel anything — a RustV-native
+wait, not poll/epoll.
+
+The last yield-pollers: compositor/terminal/sh spun
+`input_poll` + yield per scheduler round while idle,
+because input IRQs had no sleeper wake path (the net-blocks
+addendum's named next step). Now they block:
+
+1. **`SYS_INPUT_WAIT` 1027** (kernel + proto + rt
+   `input_wait`): block until a deliverable input event
+   (returns 1, not consumed), an uptime-ms deadline, a
+   mailbox delivery, or termination (returns 0, loop and
+   re-check). Flag `INPUT_WAIT_STDIN` also wakes on UART
+   stdin bytes (the shell only — compositor/terminal must
+   not wake/spin on a byte only sh will read). Same INPUT
+   READ gate as `input_poll`; unknown flags `-EINVAL`;
+   already-ready input/mail/stdin/past deadline return at
+   once. New `TaskState::BlockedInput` +
+   `input_wait_stdin`; `Scheduler::wake_input_waiters`
+   (readiness as a closure, host-pinned wake table) runs
+   in `schedule()`/`exit_to()` beside the sleeper wake.
+   `vinput::has_deliverable` mirrors `poll` head-of-line
+   routing, so nobody wakes for another task's event.
+   `deliver_local` and `do_terminate` wake waiters (the
+   one-wake-site rule extended).
+2. **IRQ wake**: `trap::on_external` completes the PLIC
+   IRQ, then reschedules when input/stdin is pending — a
+   waiter on the IRQ's hart wakes at once; a waiter on
+   another hart wakes at its own next tick (10 ms), its
+   scheduler never touched cross-hart. Focus/takeover/
+   revoke changes take effect at the next wake check or
+   the caller's bounded deadline.
+3. **Userspace blocks**: compositor waits to its next
+   probe/panel/retry due time, terminal to submit-retry
+   due or a 1 s heartbeat, sh (stdin flag) to a 1 s
+   heartbeat; sh `input` waits to its window deadline and
+   `ping` sleeps a tick between polls (net's shape).
+   Every site degrades to yield on errno (old kernel /
+   revoked handle), never a spin. No userspace yield-poll
+   loop remains (init/net/seat already blocked).
+
+Gate after: 8/8, 295/295 plain + diag (kernel 169,
+compositor 6, terminal 12; +3 tests: wake table,
+compositor/terminal wait deadlines; syscall number/flag
+pinned kernel + proto, rt host `-ENOSYS` pinned), clippy
+clean host + target. Ordered build
+`builds/rustv-2026-12-29-input-wait` (22,189,640 B,
+SHA256 `56ae1af9…0e6b`, all 8 userspace ELFs embedded,
+`do_input_wait`/`wake_input_waiters` symbols verified).
+Sandbox boot (rv64-emu release, disk copy): six services
+up, typed `help`/`echo` woke the blocked shell and
+answered, compositor first frame, terminal surface,
+ticks to 300, zero FAULTs; the run then idled in `wfi`
+to the host timeout instead of burning the instruction
+budget on yield spin. Still owed on-box, same one boot:
+QEMU `-smp 4`, DHCP lease, `net status`/`ping`/
+`resolve`/`ping example.com`, display frames, M5 diag
+boot — plus now: mouse/keyboard wake latency in the GTK
+window, and idle CPU with compositor/terminal/sh blocked.

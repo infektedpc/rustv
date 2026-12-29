@@ -65,6 +65,28 @@ const PANEL_MS: u64 = 500;
 /// Takeover retry cadence while display-less (ms).
 const RETRY_MS: u64 = 500;
 
+/// Idle-wait deadline: the next periodic work due (surface
+/// probe / panel refresh / takeover retry), so `input_wait`
+/// wakes for mouse input or mail at once and otherwise
+/// exactly when the loop has something timed to do. A due
+/// time already past returns as-is — the wait answers at
+/// once and the loop does the due work (which re-arms its
+/// timestamp), so it cannot spin.
+fn next_wait_deadline(
+    took_over: bool,
+    last_probe: u64,
+    last_panel: u64,
+    last_retry: u64,
+) -> u64 {
+    let mut due = last_panel.saturating_add(PANEL_MS);
+    if took_over {
+        due = due.min(last_probe.saturating_add(PROBE_MS));
+    } else {
+        due = due.min(last_retry.saturating_add(RETRY_MS));
+    }
+    due
+}
+
 // ---------------------------------------------------------------------
 // Pure core (host-tested): known surfaces, hit test, panel
 // text, pointer state.
@@ -443,7 +465,16 @@ pub fn main() -> i32 {
         }
 
         if !did_work {
-            rt::yield_now();
+            // Block until mouse input / mail, or the next
+            // periodic probe/panel/retry is due — no yield
+            // spin. A kernel without `input_wait` (or a
+            // revoked INPUT handle) answers an errno at
+            // once; degrade to the old yield, never a spin.
+            let deadline =
+                next_wait_deadline(took_over, last_probe, last_panel, last_retry);
+            if rt::input_wait(deadline, false) < 0 {
+                rt::yield_now();
+            }
         }
     }
 }
@@ -468,6 +499,20 @@ mod tests {
             },
             hash: 0,
         }
+    }
+
+    #[test]
+    fn wait_deadline_is_the_next_periodic_work() {
+        // Taken over: the 50 ms surface probe dominates.
+        assert_eq!(next_wait_deadline(true, 1000, 1000, 0), 1050);
+        // Panel due sooner than the probe: panel wins.
+        assert_eq!(next_wait_deadline(true, 1000, 600, 0), 1050);
+        assert_eq!(next_wait_deadline(true, 2000, 600, 0), 1100);
+        // Display-less: takeover retry vs panel, sooner wins.
+        assert_eq!(next_wait_deadline(false, 0, 1000, 1200), 1500);
+        assert_eq!(next_wait_deadline(false, 0, 2000, 1200), 1700);
+        // Saturates instead of wrapping.
+        assert_eq!(next_wait_deadline(true, u64::MAX, u64::MAX, 0), u64::MAX);
     }
 
     #[test]

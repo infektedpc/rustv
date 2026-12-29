@@ -85,6 +85,14 @@ pub const SYS_NET_DNS_POLL: u64 = 1025;
 /// deadline (`SYS_UPTIME` clock); a mailbox delivery or
 /// termination wakes the sleeper early, so callers loop.
 pub const SYS_SLEEP_UNTIL: u64 = 1026;
+/// Input wait (2026-12-29): block until a deliverable input
+/// event (returns 1, not consumed), an uptime-ms deadline,
+/// a mailbox delivery, or termination (returns 0). Needs a
+/// live INPUT READ handle, like `SYS_INPUT_POLL`.
+pub const SYS_INPUT_WAIT: u64 = 1027;
+/// `SYS_INPUT_WAIT` flag: also wake on pending UART stdin
+/// bytes (the shell's idle wait).
+pub const INPUT_WAIT_STDIN: u64 = 1;
 /// Longest DNS name `SYS_NET_DNS` accepts (mirrors the
 /// kernel's `DNS_NAME_MAX`; a trailing dot may add one).
 pub const DNS_NAME_MAX: usize = 253;
@@ -713,6 +721,8 @@ mod tests {
         assert_eq!(SYS_NET_DNS, 1024);
         assert_eq!(SYS_NET_DNS_POLL, 1025);
         assert_eq!(SYS_SLEEP_UNTIL, 1026);
+        assert_eq!(SYS_INPUT_WAIT, 1027);
+        assert_eq!(INPUT_WAIT_STDIN, 1);
         assert_eq!(DNS_NAME_MAX, 253);
     }
 

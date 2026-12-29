@@ -94,6 +94,21 @@ pub const BANNER: &str = "rustv terminal (fresh)\ntype `help` for builtins\n";
 /// must not become a spin.
 const SUBMIT_RETRY_MS: u64 = 1000;
 
+/// Idle heartbeat (ms): with no submit retry pending, the
+/// wait deadline is this far out — keyboard/mail wakes are
+/// immediate, so the heartbeat only bounds a missed wake.
+const IDLE_WAIT_MS: u64 = 1000;
+
+/// Idle-wait deadline: a throttled submit retry's due time
+/// when dirty, else one heartbeat from `now`.
+fn next_wait_deadline(now: u64, dirty: bool, last_submit_fail: u64) -> u64 {
+    if dirty && last_submit_fail != 0 {
+        last_submit_fail.saturating_add(SUBMIT_RETRY_MS)
+    } else {
+        now.saturating_add(IDLE_WAIT_MS)
+    }
+}
+
 // ---------------------------------------------------------------------
 // The cell-grid screen (pure, host-tested).
 // ---------------------------------------------------------------------
@@ -752,8 +767,9 @@ static PIXELS: SurfacePixels =
     SurfacePixels(UnsafeCell::new([0; (SURFACE_W * SURFACE_H * 4) as usize]));
 
 /// The terminal: register, banner window, submit the
-/// surface, then poll keyboard + mailbox, yielding every
-/// empty iteration. Re-renders/re-submits only on change.
+/// surface, then poll keyboard + mailbox, blocking in
+/// `input_wait` when idle. Re-renders/re-submits only on
+/// change.
 /// Never returns except via the shell's `exit` (init
 /// restarts it, `restart = "always"`).
 pub fn main() -> i32 {
@@ -867,7 +883,15 @@ pub fn main() -> i32 {
         }
 
         if !did_work {
-            rt::yield_now();
+            // Block until keyboard input / mail, a submit
+            // retry is due, or the heartbeat — no yield
+            // spin. Errno (old kernel, revoked INPUT
+            // handle) degrades to the old yield.
+            let deadline =
+                next_wait_deadline(rt::uptime(), dirty, last_submit_fail);
+            if rt::input_wait(deadline, false) < 0 {
+                rt::yield_now();
+            }
         }
     }
 }
@@ -907,6 +931,18 @@ mod tests {
             out.extend_from_slice(km.feed(key(code_of(c), 0)).as_slice());
         }
         out
+    }
+
+    #[test]
+    fn wait_deadline_is_retry_due_or_heartbeat() {
+        assert_eq!(next_wait_deadline(5000, false, 0), 6000);
+        assert_eq!(next_wait_deadline(5000, true, 0), 6000);
+        // Dirty with a throttled submit: wake at retry due,
+        // even when that is sooner than the heartbeat.
+        assert_eq!(next_wait_deadline(5000, true, 4500), 5500);
+        // Clean again: the stale fail time is ignored.
+        assert_eq!(next_wait_deadline(5000, false, 4500), 6000);
+        assert_eq!(next_wait_deadline(u64::MAX, false, 0), u64::MAX);
     }
 
     #[test]
