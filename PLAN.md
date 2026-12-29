@@ -939,3 +939,104 @@ DHCP/ping/DNS). Still owed on-box, same one boot: QEMU
 `-smp 4`, DHCP lease, `net status`, `net ping 10.0.2.2`,
 `net resolve example.com`, now also `net ping
 example.com`, display frames, M5 diag boot.
+
+## Addendum (2026-12-29) — sleep_until timed wait, local round
+
+One local round, no push (Joel's word + lock still owed),
+baseline gate first (8/8, 289/289). Held items untouched:
+sh `fault` isolation still needs Joel's go; sh's
+fourteen-builtin contract left alone (14 vs 15 still
+Joel's decision).
+
+The documented next step since M6: init's supervisor loop
+was try_recv + yield per pass, burning roughly one quantum
+per scheduler round while idle, because no timed wait
+existed. Now it does:
+
+1. **`SYS_SLEEP_UNTIL` 1026** (kernel + proto + rt
+   `sleep_until`): block until an uptime-ms deadline (the
+   `SYS_UPTIME` clock); a past deadline returns at once.
+   New `TaskState::BlockedSleep` + `Task.sleep_until_ms`;
+   `Scheduler::wake_expired_sleepers(now)` runs in
+   `schedule()` and `exit_to()` before `decide()`, and the
+   timer tick reaches `schedule()` even on an idle hart, so
+   wake precision is one tick (10 ms) with no new wake path
+   in the trap handler.
+2. **Early wake on message / termination**: the one wake
+   site (`ipc::deliver_local`) now wakes `BlockedSleep` as
+   well as `BlockedRecv`; `notify_exit`'s local path was
+   folded into `deliver_local` so the exit wake cannot
+   drift from the message wake; `do_terminate` wakes a
+   sleeping victim. Callers loop and re-check — documented
+   on the syscall, the rt wrapper, and init.
+3. **Init sleeps**: `Init::next_wake(now)` = earliest
+   future restart-backoff / `after` ready-timeout among
+   `Starting` services, capped at a 1 s heartbeat (a missed
+   wake costs at most 1 s); the run loop blocks in
+   `sleep_until` instead of yield-polling. A kernel without
+   the syscall answers `-ENOSYS` and init degrades to the
+   old poll, never a wedge.
+
+Gate after: 8/8, 291/291 plain + diag (kernel 168, init 7;
++2 tests: wake-only-due-sleepers, next_wake
+deadline/heartbeat table; syscall number pinned kernel +
+proto, rt host `-ENOSYS` pinned), clippy clean host +
+target. Ordered build `builds/rustv-2026-12-29-sleep-until`
+(22,161,272 B, SHA256 `af1739da…344`, all 8 userspace ELFs
+embedded, `do_sleep_until`/`wake_expired_sleepers` symbols
+verified in the ELF). No sandbox boot this round (no
+prebuilt emulator binary in the sandbox; the wake logic is
+host-tested pure scheduler code, same proof shape as
+BlockedRecv). Still owed on-box, same one boot: QEMU
+`-smp 4`, DHCP lease, `net status`, `net ping 10.0.2.2`,
+`net resolve example.com`, `net ping example.com`, display
+frames, M5 diag boot — plus now: init idle (no yield spin;
+services still restart on exit, initctl still answers
+promptly while init sleeps).
+
+## Addendum (2026-12-29) — net service blocks/sleeps, local round
+
+One local round, no push (Joel's word + lock still owed),
+baseline gate first (8/8, 291/291 — re-verified this round;
+the sleep_until round above had landed in-tree with its
+build + docs, only its worker report was lost). Held items
+untouched: sh `fault` isolation still needs Joel's go; sh's
+fourteen-builtin contract left alone (14 vs 15 still Joel's
+decision, sh not touched at all this round).
+
+The follow-on sleep_until made possible: the net service
+was the last pure-mailbox yield-poller (try-recv + yield per
+scheduler round while idle, yield between ping/DNS polls).
+
+1. **Idle blocks**: `Net::run` now blocks in
+   `msg_recv_stamped` (the seat's shape — net has no timers
+   of its own, so zero idle wakeups; termination wakes a
+   blocked recv kernel-side).
+2. **Poll waits sleep one tick**: ping/DNS `EAGAIN` arms call
+   `wait_poll()` = `sleep_until(now + POLL_WAIT_MS)` (10 ms,
+   one timer tick; `poll_deadline` saturates). Early wake on
+   a message just re-polls — queued mail is handled after
+   the command, as under the yield loop. The reported RTT
+   is measured kernel-side, so the tick only bounds print
+   latency. A kernel without `sleep_until` answers
+   `-ENOSYS` and `wait_poll` degrades to the old yield,
+   never a spin. The bounded init-lookup retry at startup
+   still yields (1000 tries, boot-only).
+
+Not done, deliberately: sh/compositor/terminal input loops
+still yield-poll `input_poll` — input IRQs have no sleeper
+wake path yet, so sleeping there would add key latency;
+that wake path is the next kernel step if Joel wants it.
+
+Gate after: 8/8, 292/292 plain + diag (net 7; +1 test:
+poll deadline one-tick/saturating), clippy clean host +
+target. Ordered build `builds/rustv-2026-12-29-net-blocks`
+(22,163,344 B, SHA256 `72c6541c…f6051`, all 8 userspace
+ELFs embedded, `poll_deadline`/`wait_poll` symbols verified
+in the net ELF). No sandbox boot this round (no prebuilt
+emulator binary; blocking recv is the seat's proven shape
+and sleep_until is host-tested scheduler code). Still owed
+on-box, same one boot as above, plus now: `msg 3 net
+status`/`ping`/`resolve` still answer promptly with net
+blocked idle, and initctl stop/start of net still works
+(terminate wakes the blocked recv).

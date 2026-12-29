@@ -33,12 +33,15 @@
 //! which init starts it anyway and logs the timeout — a
 //! service that never signals ready must not wedge the boot).
 //!
-//! The poll loop: init drains its mailbox with non-blocking
-//! stamped receives and yields between passes. A timed wait
-//! syscall does not exist yet, so this is the honest shape
-//! for M6 (a `sleep_until` syscall is the natural next step);
-//! each pass is one `try_recv` + one yield, so init burns
-//! roughly one quantum per scheduler round while idle.
+//! The wait loop: init drains its mailbox with non-blocking
+//! stamped receives, spawns what's due, then blocks in
+//! `sleep_until` (2026-12-29) until its next timer deadline
+//! (a restart backoff or an `after` ready-timeout), capped
+//! at a 1 s heartbeat. A mailbox delivery wakes the sleep
+//! early, so exit notifications and initctl commands are
+//! handled at once; idle init burns no quanta. (Before
+//! `sleep_until` this was try_recv + yield per pass — one
+//! quantum per scheduler round while idle.)
 
 #![no_std]
 
@@ -63,6 +66,11 @@ pub const READY_TIMEOUT_MS: u64 = 5000;
 /// Spawn failures before a service is marked `failed` and
 /// stops being retried automatically.
 pub const MAX_SPAWN_FAILURES: u32 = 5;
+/// Longest init sleeps without a timer deadline (ms): the
+/// heartbeat cap on `next_wake`. Messages wake init early,
+/// so this only bounds timer-deadline latency if a wake is
+/// ever missed.
+pub const HEARTBEAT_MS: u64 = 1000;
 /// The exit code the kernel reports for a terminated task
 /// (128 + 9, the Unix killed-by-SIGKILL convention).
 pub const EXIT_KILLED: i32 = 137;
@@ -597,8 +605,31 @@ impl Init {
         }
     }
 
+    /// The next uptime-ms deadline init must wake for: the
+    /// earliest future restart-backoff (`spawn_at`) or
+    /// `after` ready-timeout (`wait_until`) among services
+    /// still `Starting`, capped at `now + HEARTBEAT_MS` so a
+    /// missed wake costs at most one heartbeat of delay.
+    /// Pure over the entries + `now`, host-testable.
+    pub fn next_wake(&self, now: u64) -> u64 {
+        let mut wake = now + HEARTBEAT_MS;
+        for e in &self.services {
+            if e.state != SvcState::Starting || e.stopped {
+                continue;
+            }
+            if e.spawn_at > now && e.spawn_at < wake {
+                wake = e.spawn_at;
+            }
+            if e.wait_until > now && e.wait_until < wake {
+                wake = e.wait_until;
+            }
+        }
+        wake
+    }
+
     /// The supervisor loop: drain the mailbox, spawn what's
-    /// due, yield. Never returns.
+    /// due, sleep until the next deadline (woken early by
+    /// any message). Never returns.
     pub fn run(&mut self) -> ! {
         let mut buf = [0u8; 512];
         loop {
@@ -611,7 +642,11 @@ impl Init {
                 self.handle_message(&buf[..n as usize]);
             }
             self.spawn_due();
-            rt::yield_now();
+            // Block instead of yield-polling. On a kernel
+            // without the syscall this returns -ENOSYS at
+            // once and the loop degrades to the old poll —
+            // never a wedge.
+            let _ = rt::sleep_until(self.next_wake(rt::uptime()));
         }
     }
 }
@@ -759,6 +794,34 @@ mod tests {
             });
         }
         m
+    }
+
+    #[test]
+    fn next_wake_is_earliest_deadline_capped_at_heartbeat() {
+        let mut init = Init::new(manifest_with(&["sh", "net"]));
+        // Nothing pending: the heartbeat cap.
+        assert_eq!(init.next_wake(10_000), 10_000 + HEARTBEAT_MS);
+        // A restart backoff inside the heartbeat wins.
+        init.services[0].spawn_at = 10_400;
+        assert_eq!(init.next_wake(10_000), 10_400);
+        // An earlier after-timeout wins over the backoff.
+        init.services[1].wait_until = 10_200;
+        assert_eq!(init.next_wake(10_000), 10_200);
+        // Past deadlines do not pull the wake into the past
+        // (spawn_due already handled them this pass).
+        init.services[0].spawn_at = 9_000;
+        init.services[1].wait_until = 9_500;
+        assert_eq!(init.next_wake(10_000), 10_000 + HEARTBEAT_MS);
+        // Running / stopped services impose no deadline.
+        init.services[0].state = SvcState::Running;
+        init.services[0].spawn_at = 10_100;
+        init.services[1].stopped = true;
+        init.services[1].wait_until = 10_050;
+        assert_eq!(init.next_wake(10_000), 10_000 + HEARTBEAT_MS);
+        // A deadline beyond the heartbeat is capped.
+        init.services[0].state = SvcState::Starting;
+        init.services[0].spawn_at = 99_000;
+        assert_eq!(init.next_wake(10_000), 10_000 + HEARTBEAT_MS);
     }
 
     #[test]

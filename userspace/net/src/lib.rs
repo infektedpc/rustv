@@ -29,6 +29,14 @@
 //! not a crash: `status` prints `net: no net device` and the
 //! service keeps running. Exiting would only make init
 //! restart it forever under `restart = "always"`.
+//!
+//! Idle shape (2026-12-29): the service has no timers of its
+//! own, so idle it blocks on its mailbox (`msg_recv_stamped`,
+//! like the seat) instead of try-recv + yield per scheduler
+//! round. While a ping/DNS query is in flight it sleeps one
+//! timer tick between polls (`sleep_until`, early-woken by
+//! any message — queued mail is handled after the command,
+//! exactly as under the old yield loop).
 
 #![no_std]
 
@@ -168,6 +176,28 @@ pub fn dns_error_line(name: &str, err: i64) -> String {
     format!("net: resolve {name}: {why} (errno {err})")
 }
 
+/// How long to sleep between ping/DNS polls: one timer tick
+/// (10 ms, the kernel's wake precision). The round-trip the
+/// kernel reports is measured kernel-side, so this only
+/// bounds how late the result prints, never the value.
+pub const POLL_WAIT_MS: u64 = 10;
+
+/// The uptime-ms deadline for the next ping/DNS poll.
+/// Saturating: a deadline at `u64::MAX` simply never expires
+/// on its own (message/terminate still wake the sleeper).
+pub fn poll_deadline(now_ms: u64) -> u64 {
+    now_ms.saturating_add(POLL_WAIT_MS)
+}
+
+/// Sleep until the next poll. On a kernel without
+/// `sleep_until` this answers `-ENOSYS` at once; degrade to
+/// the old yield rather than spin.
+fn wait_poll() {
+    if rt::sleep_until(poll_deadline(rt::uptime())) < 0 {
+        rt::yield_now();
+    }
+}
+
 /// The net service's runtime state. It holds no state beyond
 /// its name registration: init's pid is only needed at
 /// startup, for the `ready net` message.
@@ -263,7 +293,7 @@ impl Net {
                     return;
                 }
                 r if r == -rustv_proto::EAGAIN => {
-                    rt::yield_now();
+                    wait_poll();
                 }
                 r => {
                     rt::print(&format!("{}\n", ping_error_line(ip, r)));
@@ -274,8 +304,8 @@ impl Net {
     }
 
     /// `resolve <name>`: start the DNS query, then poll
-    /// until it finishes (yielding between polls, like
-    /// `on_ping`). Prints the address or the reason it
+    /// until it finishes (sleeping a tick between polls,
+    /// like `on_ping`). Prints the address or the reason it
     /// failed. The name is validated kernel-side; a bad one
     /// comes back `-EINVAL`, never a panic here.
     fn on_resolve(&mut self, name: &str) {
@@ -304,7 +334,7 @@ impl Net {
             match rt::net_dns_poll() {
                 r if r >= 0 => return Ok(r as u32),
                 r if r == -rustv_proto::EAGAIN => {
-                    rt::yield_now();
+                    wait_poll();
                 }
                 r => return Err(r),
             }
@@ -339,18 +369,16 @@ impl Net {
         }
     }
 
-    /// The service loop: drain the mailbox (non-blocking),
-    /// yield. Never returns.
+    /// The service loop: block on the mailbox, handle one
+    /// message, repeat. No timers of its own, so no wakeups
+    /// while idle (the seat's shape); termination wakes a
+    /// blocked recv kernel-side. Never returns.
     pub fn run(&mut self) -> ! {
         let mut buf = [0u8; 512];
         loop {
-            match rt::msg_try_recv_stamped(&mut buf) {
-                n if n > 0 => {
-                    self.handle_message(&buf[..n as usize]);
-                }
-                _ => {
-                    rt::yield_now();
-                }
+            let n = rt::msg_recv_stamped(&mut buf);
+            if n > 0 {
+                self.handle_message(&buf[..n as usize]);
             }
         }
     }
@@ -447,6 +475,15 @@ mod tests {
         assert_eq!(classify_ping_target("10.0.2"), PingTarget::Bad);
         assert_eq!(classify_ping_target(""), PingTarget::Bad);
         assert_eq!(classify_ping_target("bad name"), PingTarget::Bad);
+    }
+
+    #[test]
+    fn poll_deadline_is_one_tick_out_and_saturates() {
+        assert_eq!(POLL_WAIT_MS, 10);
+        assert_eq!(poll_deadline(0), 10);
+        assert_eq!(poll_deadline(5_000), 5_010);
+        assert_eq!(poll_deadline(u64::MAX), u64::MAX);
+        assert_eq!(poll_deadline(u64::MAX - 5), u64::MAX);
     }
 
     #[test]

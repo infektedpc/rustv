@@ -96,6 +96,10 @@ pub const SYS_NET_DNS: u64 = 1024;
 /// Net (2026-12-27): poll the DNS query in flight; a
 /// resolved address returns in userspace order.
 pub const SYS_NET_DNS_POLL: u64 = 1025;
+/// Timed wait (2026-12-29): block until an uptime-ms
+/// deadline (`SYS_UPTIME` clock), woken early by a mailbox
+/// delivery or termination. The init poll loop's wait.
+pub const SYS_SLEEP_UNTIL: u64 = 1026;
 
 /// errno values returned as negative `a0` (old tree's numbers).
 pub const EPERM: i64 = 1;
@@ -245,6 +249,7 @@ pub fn handle_ecall(frame: &mut TrapFrame, hart: usize) {
         SYS_NET_PING_POLL => do_net_ping_poll(frame),
         SYS_NET_DNS => do_net_dns(frame, hart, a0 as usize, a1 as usize, a2 as u32),
         SYS_NET_DNS_POLL => do_net_dns_poll(frame),
+        SYS_SLEEP_UNTIL => do_sleep_until(frame, hart, a0),
         SYS_PING => {
             set_ret(frame, 0);
             advance(frame);
@@ -1149,6 +1154,44 @@ fn do_msg_recv(
     }
 }
 
+/// `sleep_until(deadline_ms)`: block until the uptime-ms
+/// deadline (the `SYS_UPTIME` clock), then return 0. A
+/// deadline already past returns immediately without
+/// blocking. The wait may end EARLY — a mailbox delivery
+/// (`ipc::deliver_local`) or a termination wakes the sleeper
+/// so it can handle the message / die promptly — so callers
+/// loop and re-check their own conditions (init's supervisor
+/// loop is the shape). No cap on the deadline: a far-future
+/// sleeper is still reachable by message and `terminate`.
+/// Wake precision is one timer tick (10 ms): the tick reaches
+/// `schedule()` even on an idle hart, and `schedule` wakes
+/// expired sleepers before deciding.
+fn do_sleep_until(frame: &mut TrapFrame, hart: usize, deadline_ms: u64) {
+    let now = timer::ticks_to_ms(timer::ticks());
+    if deadline_ms <= now {
+        set_ret(frame, 0);
+        advance(frame);
+        return;
+    }
+    let pid = current_pid(hart);
+    {
+        let s = tasks::scheduler(hart);
+        let Some(t) = s.task_mut(pid) else {
+            set_ret(frame, -ESRCH);
+            advance(frame);
+            return;
+        };
+        t.state = TaskState::BlockedSleep;
+        t.sleep_until_ms = deadline_ms;
+    } // scheduler borrow ends before the switch
+    set_ret(frame, 0);
+    advance(frame);
+    tasks::schedule(hart);
+    // Resumed: deadline passed, a message arrived, or we are
+    // dying (the next scheduling point terminates us). The
+    // return value was set before blocking; nothing to redo.
+}
+
 /// The `MailboxMsg` wire envelope (M6, R4): `sender_pid` u32
 /// LE, `sender_caps` u32 LE, `len` u8, then the payload.
 /// Nine header bytes, fixed layout, no padding — the
@@ -1396,8 +1439,9 @@ fn do_terminate(frame: &mut TrapFrame, hart: usize, pid: u32) {
         return;
     };
     t.dying = true;
-    if t.state == TaskState::BlockedRecv {
+    if t.state == TaskState::BlockedRecv || t.state == TaskState::BlockedSleep {
         t.state = TaskState::Ready;
+        t.sleep_until_ms = 0;
     }
     set_ret(frame, 0);
     advance(frame);
@@ -1437,7 +1481,7 @@ pub fn terminate_current(hart: usize, code: i32) -> ! {
 }
 
 /// Queue `exit <pid> <code>` in init's mailbox (and wake init
-/// if it is blocked in `msg_recv`). Silently dropped when init
+/// if it is blocked in `msg_recv` or `sleep_until`). Silently dropped when init
 /// does not exist or its mailbox is full. M5: init may live on
 /// another hart — a remote exit notification goes through the
 /// cross-hart queue + an IPI instead of a direct push.
@@ -1453,17 +1497,10 @@ pub(crate) fn notify_exit(hart: usize, pid: u32, code: i32) {
         return;
     }
     if init_hart == hart {
-        let s = tasks::scheduler(hart);
-        if let Some(init) = s.task_mut(INIT_PID) {
-            if init.mailbox.len() < MAILBOX_CAP {
-                let was_blocked = init.state == TaskState::BlockedRecv;
-                init.mailbox.push_back(msg);
-                tasks::note_mailbox_push(INIT_PID);
-                if was_blocked {
-                    init.state = TaskState::Ready;
-                }
-            }
-        }
+        // Through `deliver_local`, the one wake site: init
+        // blocked in `msg_recv` OR asleep in `sleep_until`
+        // both wake for an exit notification.
+        let _ = ipc::deliver_local(INIT_PID, msg, hart);
     } else {
         // Fire-and-forget across harts: a failure (full
         // queue, dead init) drops the notification, exactly
@@ -1497,6 +1534,7 @@ mod tests {
         assert_eq!(SYS_SURFACE_READ, 1010);
         assert_eq!(SYS_FOCUS_SET, 1011);
         assert_eq!(SYS_TASK_LIST, 1012);
+        assert_eq!(SYS_SLEEP_UNTIL, 1026);
     }
 
     #[test]

@@ -155,6 +155,11 @@ pub enum TaskState {
     Running,
     /// Blocked in `msg_recv` with an empty mailbox.
     BlockedRecv,
+    /// Blocked in `sleep_until` until `sleep_until_ms`
+    /// (uptime ms), or woken early by a mailbox delivery /
+    /// termination. Woken by `wake_expired_sleepers` at a
+    /// scheduling point once the deadline passes.
+    BlockedSleep,
 }
 
 /// Maximum open files per task (fds 0/1/2 are stdin/stdout/
@@ -200,6 +205,9 @@ pub struct Task {
     /// starts at 3); a file opened by `open()` occupies the
     /// lowest free slot from 3 up. `None` is a free slot.
     pub fds: [Option<crate::fs::OpenFile>; MAX_FDS],
+    /// `sleep_until` deadline (uptime ms) while
+    /// `BlockedSleep`; 0 when not sleeping.
+    pub sleep_until_ms: u64,
     /// Exit code, once the task has exited.
     pub exit_code: Option<i32>,
 }
@@ -249,6 +257,7 @@ impl Task {
             mailbox: VecDeque::new(),
             handles: [None; crate::handles::MAX_HANDLES],
             fds: [None; MAX_FDS],
+            sleep_until_ms: 0,
             exit_code: None,
         }
     }
@@ -283,7 +292,8 @@ pub enum ScheduleAction {
 /// One hart's runqueue. Tasks never migrate: a task is created
 /// on a hart and stays in that hart's scheduler until it exits.
 pub struct Scheduler {
-    /// All live tasks on this hart (Ready, Running, BlockedRecv).
+    /// All live tasks on this hart (Ready, Running,
+    /// BlockedRecv, BlockedSleep).
     pub tasks: Vec<Task>,
     /// Pid of the running task, if any.
     pub current: Option<u32>,
@@ -375,6 +385,27 @@ impl Scheduler {
             Some(pid) if Some(pid) == self.current => ScheduleAction::Stay,
             Some(pid) => ScheduleAction::SwitchTo(pid),
         }
+    }
+
+    /// Wake every `BlockedSleep` task whose deadline has
+    /// passed (`now_ms` is uptime ms, the `SYS_UPTIME`
+    /// clock): back to Ready, deadline cleared. Returns how
+    /// many woke. Called at every scheduling point
+    /// (`schedule` / `exit_to`) before `decide`, so a sleeper
+    /// is pickable in the same pass; the timer tick reaches
+    /// `schedule` even when the hart is idle, so an all-asleep
+    /// hart still wakes its sleepers within one tick (10 ms)
+    /// of their deadlines.
+    pub fn wake_expired_sleepers(&mut self, now_ms: u64) -> usize {
+        let mut woke = 0;
+        for t in &mut self.tasks {
+            if t.state == TaskState::BlockedSleep && now_ms >= t.sleep_until_ms {
+                t.state = TaskState::Ready;
+                t.sleep_until_ms = 0;
+                woke += 1;
+            }
+        }
+        woke
     }
 
     /// Move the task with `pid` to the dead list (its stack is
@@ -741,6 +772,7 @@ pub fn set_hart_cb(hart: usize, kstack_top: usize) {
 pub fn schedule(hart: usize) {
     let s = scheduler(hart);
     s.reap_dead();
+    s.wake_expired_sleepers(crate::timer::ticks_to_ms(crate::timer::ticks()));
     // A task marked dying (`SYS_TERMINATE`) is terminated
     // here, on its OWN hart, at a scheduling point — the first
     // thing `schedule()` does, before `decide()` can re-select
@@ -829,6 +861,7 @@ pub fn schedule(hart: usize) {
 #[cfg(target_arch = "riscv64")]
 pub fn exit_to(hart: usize) -> ! {
     let s = scheduler(hart);
+    s.wake_expired_sleepers(crate::timer::ticks_to_ms(crate::timer::ticks()));
     let action = s.decide();
     match action {
         ScheduleAction::Stay => {
@@ -952,6 +985,39 @@ mod tests {
         assert_eq!(s.pick_next(), Some(4));
         s.task_mut(4).unwrap().state = TaskState::BlockedRecv;
         assert_eq!(s.pick_next(), None);
+    }
+
+    #[test]
+    fn wake_expired_sleepers_wakes_only_due_sleepers() {
+        let mut s = Scheduler::new();
+        let mut due = test_task(3);
+        due.state = TaskState::BlockedSleep;
+        due.sleep_until_ms = 1000;
+        s.add_task(due);
+        let mut later = test_task(4);
+        later.state = TaskState::BlockedSleep;
+        later.sleep_until_ms = 5000;
+        s.add_task(later);
+        let mut recv = test_task(5);
+        recv.state = TaskState::BlockedRecv;
+        s.add_task(recv);
+        // Before any deadline: nobody wakes, sleepers are
+        // not pickable.
+        assert_eq!(s.wake_expired_sleepers(999), 0);
+        assert_eq!(s.pick_next(), None);
+        // At the deadline (inclusive): only the due sleeper
+        // wakes, deadline cleared; the later sleeper and the
+        // BlockedRecv task stay blocked.
+        assert_eq!(s.wake_expired_sleepers(1000), 1);
+        assert_eq!(s.task(3).unwrap().state, TaskState::Ready);
+        assert_eq!(s.task(3).unwrap().sleep_until_ms, 0);
+        assert_eq!(s.task(4).unwrap().state, TaskState::BlockedSleep);
+        assert_eq!(s.task(5).unwrap().state, TaskState::BlockedRecv);
+        assert_eq!(s.pick_next(), Some(3));
+        // Idempotent: a second pass at the same time wakes
+        // nobody new.
+        assert_eq!(s.wake_expired_sleepers(1000), 0);
+        assert_eq!(s.wake_expired_sleepers(5000), 1);
     }
 
     #[test]

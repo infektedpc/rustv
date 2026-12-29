@@ -571,6 +571,17 @@ pub fn yield_now() {
     let _ = sys0(proto::SYS_YIELD);
 }
 
+/// `sleep_until(deadline_ms)` — block until the uptime-ms
+/// deadline (the `uptime()` clock); a past deadline returns
+/// at once. May return EARLY when a message lands in the
+/// mailbox (or the task is being terminated): loop and
+/// re-check, like init's supervisor loop. 0, or a negative
+/// errno (host stub: `-ENOSYS`, so host code must not rely
+/// on actually sleeping).
+pub fn sleep_until(deadline_ms: u64) -> i64 {
+    sys1(proto::SYS_SLEEP_UNTIL, deadline_ms)
+}
+
 /// `getpid()` — this task's pid.
 pub fn getpid() -> u32 {
     sys0(proto::SYS_GETPID) as u32
@@ -889,6 +900,7 @@ mod tests {
         // returns -ENOSYS instead of trapping.
         assert_eq!(sys0(proto::SYS_GETPID), -38);
         assert_eq!(sys0(proto::SYS_UPTIME), -38);
+        assert_eq!(sleep_until(60_000), -proto::ENOSYS);
     }
 
     #[test]

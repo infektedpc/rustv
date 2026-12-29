@@ -203,7 +203,7 @@ compositor's.
 
 ```sh
 scripts/gate-diag.sh        # fmt, tests plain + diag, clippy host +
-                            # target, plain + diag builds (289/289)
+                            # target, plain + diag builds (292/292)
 ./run-qemu.sh               # boot to the milestone's target state
 ```
 

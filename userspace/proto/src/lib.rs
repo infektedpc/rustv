@@ -81,6 +81,10 @@ pub const SYS_NET_DNS: u64 = 1024;
 /// resolved address returns in the same big-endian byte
 /// order `NetStatus` fields use.
 pub const SYS_NET_DNS_POLL: u64 = 1025;
+/// Timed wait (2026-12-29): block until an uptime-ms
+/// deadline (`SYS_UPTIME` clock); a mailbox delivery or
+/// termination wakes the sleeper early, so callers loop.
+pub const SYS_SLEEP_UNTIL: u64 = 1026;
 /// Longest DNS name `SYS_NET_DNS` accepts (mirrors the
 /// kernel's `DNS_NAME_MAX`; a trailing dot may add one).
 pub const DNS_NAME_MAX: usize = 253;
@@ -708,6 +712,7 @@ mod tests {
         assert_eq!(SYS_NET_PING_POLL, 1023);
         assert_eq!(SYS_NET_DNS, 1024);
         assert_eq!(SYS_NET_DNS_POLL, 1025);
+        assert_eq!(SYS_SLEEP_UNTIL, 1026);
         assert_eq!(DNS_NAME_MAX, 253);
     }
 
