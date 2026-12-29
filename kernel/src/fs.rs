@@ -693,8 +693,23 @@ pub fn fs_write(file: &mut OpenFile, buf: &[u8]) -> Result<usize, i64> {
 /// dispatcher.
 pub fn fs_close(_file: OpenFile) {}
 
-/// The disk self-test: open `/hello.txt`, read it, and check the
-/// 18 bytes are `Hello from RustV!\n`. It runs through
+/// The two accepted `/hello.txt` contents (both 18 bytes).
+/// The shared disk image predates RustV and says
+/// `Hello from RustOS!`; a regenerated RustV disk says
+/// `Hello from RustV!`. Accepting either keeps the self-test
+/// an exact-match read-path proof on both images instead of
+/// failing every boot on the disk Joel actually has. Which
+/// string was read is printed, so the boot line still says
+/// which disk booted. (Accept-either was the prepared option
+/// awaiting Joel's call, 2026-12-22; applied locally
+/// 2026-12-26, revert is this one predicate.)
+pub fn hello_content_ok(bytes: &[u8]) -> bool {
+    bytes == b"Hello from RustV!\n" || bytes == b"Hello from RustOS!\n"
+}
+
+/// The disk self-test: open `/hello.txt`, read it, and check
+/// the 18 bytes are one of the two accepted greetings (see
+/// [`hello_content_ok`]). It runs through
 /// [`fs_open`]/[`fs_read`]/[`fs_close`] — the same functions the
 /// syscall dispatcher calls for `cat` — so a green self-test
 /// proves the read path the shell will take. Prints the result
@@ -706,8 +721,12 @@ pub fn self_test() -> bool {
             match fs_read(&mut file, &mut buf) {
                 Ok(n) => {
                     fs_close(file);
-                    if n == 18 && &buf[..n] == b"Hello from RustV!\n" {
-                        crate::println!("fs: self-test OK — read 18 bytes: \"Hello from RustV!\"");
+                    if hello_content_ok(&buf[..n]) {
+                        crate::println!(
+                            "fs: self-test OK — read {} bytes: {:?}",
+                            n,
+                            core::str::from_utf8(&buf[..n]).unwrap_or("?")
+                        );
                         true
                     } else {
                         crate::println!("fs: self-test FAILED — /hello.txt has the wrong content");
@@ -725,5 +744,22 @@ pub fn self_test() -> bool {
             crate::println!("fs: self-test FAILED — open returned {}", e);
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hello_content_ok;
+
+    #[test]
+    fn hello_content_accepts_both_disk_greetings_only() {
+        assert!(hello_content_ok(b"Hello from RustV!\n"));
+        assert!(hello_content_ok(b"Hello from RustOS!\n"));
+        // Still exact-match: wrong name, missing newline,
+        // trailing junk, and empty all fail.
+        assert!(!hello_content_ok(b"Hello from RustX!\n"));
+        assert!(!hello_content_ok(b"Hello from RustV!"));
+        assert!(!hello_content_ok(b"Hello from RustV!\n\n"));
+        assert!(!hello_content_ok(b""));
     }
 }

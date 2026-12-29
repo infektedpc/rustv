@@ -31,7 +31,7 @@ use crate::devices;
 use crate::fs;
 use crate::ipc::{self, DeliverErr};
 use crate::netstack;
-use crate::stack::NetStatus;
+use crate::stack::{ip_from_user, ip_to_user, NetStatus, DNS_NAME_MAX};
 use crate::surfaces;
 use crate::tasks::{self, TaskState, MAILBOX_CAP, MAILBOX_MSG_MAX};
 use crate::vinput::{self, INPUT_EVENT_LEN};
@@ -90,6 +90,12 @@ pub const SYS_NET_STATUS: u64 = 1021;
 pub const SYS_NET_PING: u64 = 1022;
 /// M8 (net): poll the ping in flight.
 pub const SYS_NET_PING_POLL: u64 = 1023;
+/// Net (2026-12-27): start a DNS A-record query for a name
+/// (name_ptr, name_len, timeout_ms) to the lease's DNS server.
+pub const SYS_NET_DNS: u64 = 1024;
+/// Net (2026-12-27): poll the DNS query in flight; a
+/// resolved address returns in userspace order.
+pub const SYS_NET_DNS_POLL: u64 = 1025;
 
 /// errno values returned as negative `a0` (old tree's numbers).
 pub const EPERM: i64 = 1;
@@ -114,7 +120,7 @@ pub const EIO: i64 = 5;
 pub const ENODEV: i64 = 19;
 /// M8 (net): cannot assign the requested address (no lease).
 pub const EADDRNOTAVAIL: i64 = 99;
-/// M8 (net): network is unreachable (off-link target).
+/// M8 (net): network is unreachable (off-link, no gateway).
 pub const ENETUNREACH: i64 = 101;
 /// M8 (net): connection timed out (ping reply).
 pub const ETIMEDOUT: i64 = 110;
@@ -237,6 +243,8 @@ pub fn handle_ecall(frame: &mut TrapFrame, hart: usize) {
         SYS_NET_STATUS => do_net_status(frame, hart, a0 as usize),
         SYS_NET_PING => do_net_ping(frame, a0 as u32, a1 as u32),
         SYS_NET_PING_POLL => do_net_ping_poll(frame),
+        SYS_NET_DNS => do_net_dns(frame, hart, a0 as usize, a1 as usize, a2 as u32),
+        SYS_NET_DNS_POLL => do_net_dns_poll(frame),
         SYS_PING => {
             set_ret(frame, 0);
             advance(frame);
@@ -837,11 +845,13 @@ fn do_net_status(frame: &mut TrapFrame, hart: usize, buf: usize) {
 }
 
 /// `net_ping(ip, timeout_ms)`: start an ICMP echo (M8).
-/// Returns 0 when under way, a negative errno otherwise (no
-/// device, no lease, busy, off-link — see
-/// `NetStack::ping_start`).
+/// `ip` is userspace order (first octet high, as the shell's
+/// `parse_ip` produces); converted to kernel order here, at
+/// the seam (see `stack::ip_to_user`). Returns 0 when under
+/// way, a negative errno otherwise (no device, no lease,
+/// busy, off-link with no gateway — see `NetStack::ping_start`).
 fn do_net_ping(frame: &mut TrapFrame, ip: u32, timeout_ms: u32) {
-    set_ret(frame, netstack::ping_start(ip, timeout_ms));
+    set_ret(frame, netstack::ping_start(ip_from_user(ip), timeout_ms));
     advance(frame);
 }
 
@@ -851,6 +861,50 @@ fn do_net_ping(frame: &mut TrapFrame, ip: u32, timeout_ms: u32) {
 /// no ping has ever started.
 fn do_net_ping_poll(frame: &mut TrapFrame) {
     set_ret(frame, netstack::ping_poll());
+    advance(frame);
+}
+
+/// `net_dns(name_ptr, name_len, timeout_ms)`: start a DNS
+/// A-record query (2026-12-27). The name is copied in and
+/// validated by the stack; `-EINVAL` for a bad buffer, bad
+/// UTF-8, or a name we will not put on the wire.
+fn do_net_dns(
+    frame: &mut TrapFrame,
+    hart: usize,
+    name_ptr: usize,
+    name_len: usize,
+    timeout_ms: u32,
+) {
+    let Some(bytes) = read_user_bytes(hart, name_ptr, name_len, DNS_NAME_MAX + 1)
+    else {
+        set_ret(frame, -EINVAL);
+        advance(frame);
+        return;
+    };
+    let Ok(name) = core::str::from_utf8(&bytes) else {
+        set_ret(frame, -EINVAL);
+        advance(frame);
+        return;
+    };
+    set_ret(frame, netstack::dns_start(name, timeout_ms));
+    advance(frame);
+}
+
+/// `net_dns_poll()`: the DNS query in flight
+/// (2026-12-27). `-EAGAIN` while it runs, the resolved
+/// address in userspace order (first octet high) when the
+/// reply arrived, a negative errno when it failed,
+/// `-EINVAL` when no query has ever started.
+fn do_net_dns_poll(frame: &mut TrapFrame) {
+    let r = netstack::dns_poll();
+    set_ret(
+        frame,
+        if r >= 0 {
+            ip_to_user(r as u32) as i64
+        } else {
+            r
+        },
+    );
     advance(frame);
 }
 

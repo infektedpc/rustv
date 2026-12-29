@@ -802,3 +802,140 @@ kernel's page-table root is still shared, so per-task
 isolation is unproven kernel work, not a shell bug; the
 builtin is the ready-made proof for when it lands.
 On-box QEMU proof owed. Local only, unpushed.
+
+## Addendum (2026-12-26) — local rounds, unpushed
+
+Four local rounds on Joel's "rounds till stop" order; no
+push (Joel's word + lock still owed), baseline gate first
+(8/8, 270/270 plain + diag, 8 clippy warnings):
+
+1. `hello.txt` self-test accepts either greeting
+   (`Hello from RustV!` or the shared disk's
+   `Hello from RustOS!`, exact-match otherwise, prints
+   which it read) — the accept-either option prepared
+   2026-12-22, applied locally; Joel can still veto.
+   `kernel/src/fs.rs`, +1 test.
+2. Init built-in fallback manifest now matches
+   `services.toml`: `net` added (six services, same
+   order/restart). It had silently diverged since M8
+   while comment + test name claimed a match.
+   `userspace/init/src/lib.rs`, test now asserts the
+   full name list.
+3. DHCP lease renewal: T1 (half lease) re-Request,
+   2 s retransmits, Ack rebinds with a fresh clock
+   (omitted fields keep bound values), Nak or full
+   expiry drops to Discovering + immediate Discover.
+   Broadcast renewal (no unicast path assumed);
+   lease_s 0 keeps keep-until-reboot. `kernel/src/stack.rs`,
+   +3 tests. DNS remains next, after on-box proof.
+4. Clippy warnings 8 → 0 (doc-list parse in `net.rs`,
+   redundant closure in `trap.rs`).
+
+Gate after: 274/274 (kernel 154). Still owed on-box:
+QEMU `-smp 4` boot (hello line now OK on the RustOS
+disk, six services, DHCP lease), sh `fault` isolation
+(per-task roots still scoped only in
+`proactivity/rustv-isolation/PLAN.md`, Joel's go owed),
+display frames, M5 diag boot.
+
+## Addendum (2026-12-27) — DNS + IP byte-order seam, local round
+
+One local round, no push (Joel's word + lock still owed),
+baseline gate first (8/8, 274/274). Held items untouched:
+sh `fault` isolation still needs Joel's go, not built.
+
+1. **IP byte-order seam fixed (latent M8 bug).** Kernel
+   addresses are `ip4` order (first octet low byte);
+   userspace speaks first-octet-high (`parse_ip("10.0.2.2")`
+   = `0x0a00_0202`, proto docs). Nothing converted at the
+   syscall boundary, so on-box `net status` would have
+   printed the lease reversed (15.2.0.10) and every
+   userspace `ping` was `-ENETUNREACH` — each side's host
+   tests were self-consistent, no test crossed the seam,
+   and the sandbox has no net device to catch it. Now
+   `stack::ip_to_user`/`ip_from_user` convert exactly once
+   at the boundary (`NetStatus::to_bytes`, `do_net_ping`,
+   `do_net_dns_poll`), pinned by
+   `ip_user_order_is_the_shells_parse_ip_order` and the
+   reworked `net_status_layout_is_28_bytes`.
+2. **DNS A-record client** (the recorded next networking
+   step): `kernel/src/stack.rs` query builder with name
+   validation (labels 1–63, alnum ends, `-`/`_` interior,
+   ≤253, trailing dot ok), response parser (compression
+   pointers, CNAME skip, NXDOMAIN/no-A `-ENOENT`,
+   SERVFAIL/TC `-EIO`, wrong-id/malformed dropped), one
+   query in flight mirroring ping's shape plus 2 s UDP
+   retransmits, ARP wait, timeout. Server = lease DNS;
+   off-link server reached via the gateway MAC (IP dst
+   stays the server) — the one routing exception, since
+   leases commonly point DNS off-link; ping stays
+   on-link-only. Syscalls `SYS_NET_DNS` 1024 /
+   `SYS_NET_DNS_POLL` 1025 (proto + rt wrappers), net
+   service `resolve <name>` (`msg 3 net resolve
+   example.com` → `net: example.com is <ip>`). sh's
+   fourteen-builtin contract left alone; a shell
+   `resolve` builtin is a follow-up if Joel wants it.
+
+Gate after: 8/8, 284/284 plain + diag (kernel 163, net 5;
++10 tests: 8 stack, 1 netstack fake-peer end-to-end
+through the real driver, 1 net error lines), clippy clean
+host + target. Ordered build
+`builds/rustv-2026-12-27-dns` (22,106,528 B, SHA256
+`2600cca4…d5bc5c`, all 8 userspace ELFs embedded, resolve
+strings verified in the ELF). No sandbox boot this round
+(no prebuilt emulator binary; it has no net device, so
+DNS proof is the fake-peer host tests, same as DHCP/ping).
+Still owed on-box, now in one boot: QEMU `-smp 4`, DHCP
+lease, `net status` (lease the right way round), `net
+ping 10.0.2.2`, `net resolve example.com`, display
+frames, M5 diag boot.
+
+## Addendum (2026-12-29) — gateway-routed ping + ping-by-name, local round
+
+One local round, no push (Joel's word + lock still owed),
+baseline gate first (8/8, 284/284). Held items untouched:
+sh `fault` isolation still needs Joel's go; sh's
+fourteen-builtin contract left alone — a shell `resolve`
+builtin (14 vs 15) is still Joel's decision, worked
+around, not decided.
+
+The gap DNS left: `resolve` returns an address that is
+usually off-link, and ping refused every off-link target
+`-ENETUNREACH`, so the resolved address could not be
+pinged. Closed from both ends:
+
+1. **One default route for ping** (`kernel/src/stack.rs`):
+   `next_hop()` — on-link direct, off-link via the lease
+   gateway's MAC (IP destination stays the target), no
+   gateway `-ENETUNREACH` — shared by `ping_start` and
+   `dns_start` (DNS behaviour unchanged). `Ping::ArpWait`
+   carries the next hop, so an unknown gateway MAC ARPs
+   for the gateway, not the target. Two cache-correctness
+   fixes ride along: IPv4 RX only learns on-link senders
+   (an off-link frame's Ethernet source is the gateway;
+   learning target -> gateway-MAC poisoned the cache),
+   and an ICMP echo request from off-link is answered via
+   the gateway MAC instead of not at all.
+2. **Ping by name in the net service**
+   (`userspace/net`): `msg 3 net ping example.com`
+   resolves first (shared `resolve()` helper with the
+   `resolve` command), prints `net: ping example.com
+   (<ip>)`, then echoes. `classify_ping_target` keeps a
+   dotted-numeric non-quad (`256.1.1.1`) a bad-address
+   error, never a DNS query. Usage: `ping <ip|name>`.
+
+Gate after: 8/8, 289/289 plain + diag (kernel 167, net 6;
++5 net, 6 new tests: next-hop table, off-link ping via gateway with
+no cache poison, ARP-for-gateway, off-link ICMP answered
+via gateway, netstack fake-peer resolve-then-ping through
+the real driver, ping-target classification — one old
+off-link-unreachable test replaced), clippy clean host +
+target. Ordered build `builds/rustv-2026-12-29-gw-ping`
+(22,147,024 B, SHA256 `55258f02…852d1`, all 8 userspace
+ELFs embedded, `ping <ip|name>` usage string verified in
+the ELF). No sandbox boot this round (emulator has no net
+device; proof is the fake-peer host tests, same as
+DHCP/ping/DNS). Still owed on-box, same one boot: QEMU
+`-smp 4`, DHCP lease, `net status`, `net ping 10.0.2.2`,
+`net resolve example.com`, now also `net ping
+example.com`, display frames, M5 diag boot.

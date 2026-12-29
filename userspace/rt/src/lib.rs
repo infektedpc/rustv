@@ -727,7 +727,7 @@ pub fn net_status(buf: &mut [u8; 28]) -> i64 {
 /// `net_ping(ip, timeout_ms)` — start an ICMP echo to `ip`
 /// (big-endian byte order, as in `NetStatus`). 0 when under
 /// way, a negative errno otherwise (no device, no lease,
-/// busy, off-link).
+/// busy, off-link with no gateway).
 pub fn net_ping(ip: u32, timeout_ms: u32) -> i64 {
     sys2(proto::SYS_NET_PING, ip as u64, timeout_ms as u64)
 }
@@ -738,6 +738,28 @@ pub fn net_ping(ip: u32, timeout_ms: u32) -> i64 {
 /// no ping has ever started.
 pub fn net_ping_poll() -> i64 {
     sys0(proto::SYS_NET_PING_POLL)
+}
+
+/// `net_dns(name, timeout_ms)` — start a DNS A-record query
+/// for `name` to the lease's DNS server (2026-12-27). 0
+/// when under way, a negative errno otherwise (no device,
+/// no lease, no DNS server in the lease, busy, bad name).
+pub fn net_dns(name: &str, timeout_ms: u32) -> i64 {
+    sys3(
+        proto::SYS_NET_DNS,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        timeout_ms as u64,
+    )
+}
+
+/// `net_dns_poll()` — the DNS query in flight (2026-12-27).
+/// `-EAGAIN` while it runs, the resolved address (big-endian
+/// byte order, as in `NetStatus`) when the reply arrived, a
+/// negative errno when it failed (`-ENOENT` for NXDOMAIN /
+/// no A record), `-EINVAL` when no query has ever started.
+pub fn net_dns_poll() -> i64 {
+    sys0(proto::SYS_NET_DNS_POLL)
 }
 
 /// `input_poll(buf)` — one input event into `buf`, 1 when

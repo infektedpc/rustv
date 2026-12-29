@@ -96,6 +96,25 @@ impl<M: Mmio> NetSubsystem<M> {
         self.stack.ping_poll(now)
     }
 
+    /// Start a DNS A-record query (`SYS_NET_DNS`): 0 when
+    /// under way, a negative errno otherwise (see
+    /// `NetStack::dns_start`).
+    pub fn dns_start(&mut self, name: &str, timeout_ms: u32, now: u64) -> i64 {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let r = self.stack.dns_start(name, timeout_ms, now, &mut out);
+        for f in out {
+            let _ = self.dev.transmit(&f);
+        }
+        r
+    }
+
+    /// Poll the DNS query in flight (`SYS_NET_DNS_POLL`).
+    /// The resolved address is kernel `ip4` order; the
+    /// syscall layer converts it to userspace order.
+    pub fn dns_poll(&mut self, now: u64) -> i64 {
+        self.stack.dns_poll(now)
+    }
+
     /// The device, for tests (the fake peer drives it).
     #[cfg(test)]
     pub fn device_mut(&mut self) -> &mut VirtioNetDevice<M> {
@@ -160,7 +179,7 @@ pub fn status() -> Result<NetStatus, i64> {
 }
 
 /// `SYS_NET_PING`: start an echo, or a negative errno (no
-/// device, no lease, busy, off-link — see
+/// device, no lease, busy, off-link with no gateway — see
 /// `NetStack::ping_start`).
 pub fn ping_start(ip: u32, timeout_ms: u32) -> i64 {
     let mut guard = NETSTACK.lock();
@@ -180,15 +199,37 @@ pub fn ping_poll() -> i64 {
     sub.ping_poll(timer::ticks())
 }
 
+/// `SYS_NET_DNS`: start an A-record query for `name`, or a
+/// negative errno (no device, no lease, no DNS server,
+/// busy, bad name — see `NetStack::dns_start`).
+pub fn dns_start(name: &str, timeout_ms: u32) -> i64 {
+    let mut guard = NETSTACK.lock();
+    let Some(sub) = guard.as_mut() else {
+        return -ENODEV;
+    };
+    sub.dns_start(name, timeout_ms, timer::ticks())
+}
+
+/// `SYS_NET_DNS_POLL`: the query in flight, or `-ENODEV`
+/// with no net device. A resolved address is kernel `ip4`
+/// order; the syscall layer converts it.
+pub fn dns_poll() -> i64 {
+    let mut guard = NETSTACK.lock();
+    let Some(sub) = guard.as_mut() else {
+        return -ENODEV;
+    };
+    sub.dns_poll(timer::ticks())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::net::SimNetForTest;
     use crate::stack::{
         arp_packet, eth_frame, icmp_echo, ip4, ipv4_packet, udp_packet, DHCP_ACK,
-        DHCP_CLIENT_PORT, DHCP_DISCOVER, DHCP_OFFER, DHCP_REQUEST, DHCP_SERVER_PORT, ETH_ARP,
-        ETH_BROADCAST, ETH_IPV4, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, IP_BROADCAST,
-        IP_PROTO_ICMP,
+        DHCP_CLIENT_PORT, DHCP_DISCOVER, DHCP_OFFER, DHCP_REQUEST, DHCP_SERVER_PORT,
+        DNS_CLIENT_PORT, DNS_SERVER_PORT, ETH_ARP, ETH_BROADCAST, ETH_IPV4,
+        ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, IP_BROADCAST, IP_PROTO_ICMP,
     };
 
     const OUR_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
@@ -197,7 +238,8 @@ mod tests {
     const OFFERED_IP: u32 = ip4(10, 0, 2, 15);
 
     /// A fake peer on the wire: a DHCP server, an ARP
-    /// responder, and an ICMP echo responder, all in one. It
+    /// responder, an ICMP echo responder, and a DNS server
+    /// (every name resolves to 93.184.216.34), all in one. It
     /// eats the frames the guest transmits (taken from the
     /// sim) and injects the answers back through the sim.
     /// The guest's stack + the real driver run against it,
@@ -271,31 +313,71 @@ mod tests {
                 return;
             }
             let src = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+            let dst = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
             let payload = &pkt[20..total];
             match pkt[9] {
-                IP_PROTO_ICMP => self.answer_icmp(src, payload),
+                IP_PROTO_ICMP => self.answer_icmp(src, dst, payload),
                 17 => self.answer_udp(src, payload),
                 _ => {}
             }
         }
 
-        fn answer_icmp(&mut self, src: u32, payload: &[u8]) {
+        fn answer_icmp(&mut self, src: u32, dst: u32, payload: &[u8]) {
             if payload.len() < 8 || payload[0] != ICMP_ECHO_REQUEST {
                 return;
             }
             let id = u16::from_be_bytes([payload[4], payload[5]]);
             let seq = u16::from_be_bytes([payload[6], payload[7]]);
             let reply = icmp_echo(ICMP_ECHO_REPLY, id, seq, &payload[8..]);
-            let pkt = ipv4_packet(SERVER_IP, src, IP_PROTO_ICMP, 9, &reply);
+            // The peer is also the gateway: an echo to an
+            // off-link dst is answered with that dst as the
+            // IP source, still from the gateway's MAC.
+            let pkt = ipv4_packet(dst, src, IP_PROTO_ICMP, 9, &reply);
             let frame = eth_frame(OUR_MAC, SERVER_MAC, ETH_IPV4, &pkt);
             self.sub.device_mut().mmio_mut().inject_rx(&frame);
         }
 
-        fn answer_udp(&mut self, _src: u32, payload: &[u8]) {
+        fn answer_dns(&mut self, src: u32, payload: &[u8]) {
+            let query = &payload[8..];
+            if query.len() < 12 {
+                return;
+            }
+            // Echo the question, append one A answer with a
+            // compression pointer back to it.
+            let mut m = Vec::new();
+            m.extend_from_slice(&query[0..2]); // id
+            m.extend_from_slice(&0x8180u16.to_be_bytes());
+            m.extend_from_slice(&1u16.to_be_bytes()); // qd
+            m.extend_from_slice(&1u16.to_be_bytes()); // an
+            m.extend_from_slice(&[0, 0, 0, 0]);
+            m.extend_from_slice(&query[12..]);
+            m.extend_from_slice(&[0xc0, 0x0c]);
+            m.extend_from_slice(&1u16.to_be_bytes()); // type A
+            m.extend_from_slice(&1u16.to_be_bytes()); // class IN
+            m.extend_from_slice(&300u32.to_be_bytes()); // TTL
+            m.extend_from_slice(&4u16.to_be_bytes());
+            m.extend_from_slice(&[93, 184, 216, 34]);
+            let udp = udp_packet(
+                SERVER_IP,
+                src,
+                DNS_SERVER_PORT,
+                DNS_CLIENT_PORT,
+                11,
+                &m,
+            );
+            let frame = eth_frame(OUR_MAC, SERVER_MAC, ETH_IPV4, &udp);
+            self.sub.device_mut().mmio_mut().inject_rx(&frame);
+        }
+
+        fn answer_udp(&mut self, src: u32, payload: &[u8]) {
             if payload.len() < 8 {
                 return;
             }
             let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+            if dst_port == DNS_SERVER_PORT {
+                self.answer_dns(src, payload);
+                return;
+            }
             if dst_port != DHCP_SERVER_PORT {
                 return;
             }
@@ -395,6 +477,46 @@ mod tests {
         assert!(!sub.bound());
         // Three Discovers went out, unanswered.
         assert_eq!(sub.device_mut().mmio_mut().take_tx_frames().len(), 3);
+    }
+
+    #[test]
+    fn dns_end_to_end_against_a_fake_peer() {
+        let mut sub = subsystem();
+        let mut peer = FakePeer { sub: &mut sub };
+        peer.answer_and_poll(0);
+        assert!(peer.sub.bound(), "lease bound, DNS = the server");
+        // No query yet: poll is -EINVAL, a bad name is too.
+        assert_eq!(peer.sub.dns_poll(5), -crate::syscall::EINVAL);
+        assert_eq!(peer.sub.dns_start("bad name!", 5000, 5), -crate::syscall::EINVAL);
+        let r = peer.sub.dns_start("example.com", 5000, 10);
+        assert_eq!(r, 0);
+        peer.answer_and_poll(12);
+        assert_eq!(
+            peer.sub.dns_poll(12),
+            ip4(93, 184, 216, 34) as i64,
+            "resolved through the real driver + stack"
+        );
+    }
+
+    #[test]
+    fn resolve_then_ping_off_link_end_to_end() {
+        // The chain `msg 3 net ping example.com` runs: DNS
+        // returns an off-link address, the ping to it goes
+        // via the gateway, the reply (IP source the target,
+        // Ethernet source the gateway) completes it — all
+        // through the real driver.
+        let mut sub = subsystem();
+        let mut peer = FakePeer { sub: &mut sub };
+        peer.answer_and_poll(0);
+        assert!(peer.sub.bound());
+        assert_eq!(peer.sub.dns_start("example.com", 5000, 10), 0);
+        peer.answer_and_poll(12);
+        let resolved = peer.sub.dns_poll(12);
+        assert_eq!(resolved, ip4(93, 184, 216, 34) as i64);
+        assert_eq!(peer.sub.ping_start(resolved as u32, 1000, 20), 0);
+        peer.answer_and_poll(22);
+        let rtt = peer.sub.ping_poll(22);
+        assert!((0..=100).contains(&rtt), "rtt {rtt} ms");
     }
 
     #[test]

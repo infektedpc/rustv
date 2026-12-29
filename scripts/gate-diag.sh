@@ -11,9 +11,13 @@
 #      rustv-hal, upstream M7-M8 added the rest, the display
 #      cleanup and the sh rewrite (2026-12-22) the rest,
 #      then the terminal rewrite + sh sink seam
-#      (2026-12-22) 9 more;
-#      tree expects 270/270 (kernel 150, hal 58, init 6,
-#      initctl 2, net 4, proto 10, rt 6, seat 1, hello 2,
+#      (2026-12-22) 9 more, then 2026-12-26 rounds
+#      (hello.txt accept-either +1, DHCP renewal +3),
+#      then 2026-12-27 DNS + IP byte-order seam
+#      (kernel +9, net +1), then 2026-12-29 gateway-routed
+#      ping + ping-by-name (kernel +4, net +1);
+#      tree expects 289/289 (kernel 167, hal 58, init 6,
+#      initctl 2, net 6, proto 10, rt 6, seat 1, hello 2,
 #      sh 11, fb 4, compositor 5, terminal 11).
 #   3. cargo test --lib --features diag-m5 (host, diag on)
 #   4. cargo clippy --lib (host)

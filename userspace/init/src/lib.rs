@@ -652,9 +652,13 @@ pub fn load_manifest() -> (Manifest, bool) {
     (builtin_manifest(), false)
 }
 
-/// The built-in fallback manifest (the rescue): the same five
-/// services `services.toml` declares. The shell is the rescue
-/// shell — it still starts, so the user can type.
+/// The built-in fallback manifest (the rescue): the same six
+/// services `services.toml` declares, in the same order. The
+/// shell is the rescue shell — it still starts, so the user
+/// can type. (`net` was missing here from M8 until
+/// 2026-12-26: the fallback silently diverged from
+/// services.toml while the comment and test name claimed
+/// they matched.)
 pub fn builtin_manifest() -> Manifest {
     let mut m = Manifest::default();
     let seat = Service {
@@ -702,7 +706,16 @@ pub fn builtin_manifest() -> Manifest {
         after: vec![],
         wants: vec![],
     };
-    m.services = alloc::vec![seat, compositor, terminal, sh, hello];
+    let net = Service {
+        name: "net".into(),
+        exec: "net".into(),
+        args: vec![],
+        restart: Restart::Always,
+        capabilities: vec![],
+        after: vec![],
+        wants: vec![],
+    };
+    m.services = alloc::vec![seat, compositor, terminal, sh, hello, net];
     m
 }
 
@@ -761,12 +774,15 @@ mod tests {
     fn builtin_manifest_matches_services_toml() {
         let m = builtin_manifest();
         assert!(m.validate().is_ok());
-        assert_eq!(m.services.len(), 5);
-        assert_eq!(m.services[0].name, "seat");
-        assert_eq!(m.services[1].name, "compositor");
+        // Same six services, same order, as services.toml.
+        let names: Vec<&str> = m.services.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["seat", "compositor", "terminal", "sh", "hello", "net"]
+        );
         assert_eq!(m.services[1].after, vec!["seat".to_string()]);
-        assert_eq!(m.services[4].name, "hello");
         assert_eq!(m.services[4].restart, Restart::OnFailure);
+        assert_eq!(m.services[5].restart, Restart::Always);
     }
 
     #[test]

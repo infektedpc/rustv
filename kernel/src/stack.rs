@@ -1,4 +1,5 @@
-//! The network stack (M8): Ethernet + ARP + DHCP + ICMP echo.
+//! The network stack (M8): Ethernet + ARP + DHCP + ICMP echo
+//! + DNS (2026-12-27).
 //!
 //! Pure packet logic — no device access, no syscalls, no time
 //! source of its own. The driver (`net.rs`) hands it received
@@ -13,11 +14,25 @@
 //! - Ethernet encode/decode, ARP request/reply with an 8-entry
 //!   cache, a DHCP client (Discover/Offer/Request/Ack, retries
 //!   every 2 s), ICMP echo request/reply with one ping in
-//!   flight at a time. DNS is NOT here (next step).
-//! - No routing table: a ping target must be on-link (same
-//!   subnet as the lease) or it is `-ENETUNREACH`. No lease
-//!   renewal yet: a bound lease is kept until the machine
-//!   reboots (renewal is the next step — see PLAN.md).
+//!   flight at a time, and a DNS A-record client (one query in
+//!   flight, retransmits every 2 s) against the lease's DNS
+//!   server.
+//! - No routing table, one default route: an on-link
+//!   destination (same subnet as the lease) is reached
+//!   directly, an off-link one via the lease gateway's MAC
+//!   (the IP destination stays the target) — DNS first
+//!   (2026-12-27, leases commonly point DNS off-link), ping
+//!   the same way from 2026-12-29, so an address `resolve`
+//!   returns can actually be pinged. Off-link with no
+//!   gateway in the lease is `-ENETUNREACH`. Lease
+//!   renewal (2026-12-26): at half the lease (T1) the client
+//!   re-Requests the same address (broadcast, like the
+//!   initial Request — no unicast path is assumed), retries
+//!   every 2 s, and an Ack rebinds with a fresh clock; a Nak
+//!   or a lease that expires unrenewed drops back to
+//!   Discovering instead of keeping a dead address forever.
+//!   A lease time of 0 (server sent no option 51) keeps the
+//!   old keep-until-reboot behaviour.
 //! - Time is ticks (10 ms each, the kernel's `timer` clock),
 //!   passed in by the caller — the stack never reads a clock.
 //!   That is what makes the state machine host-testable.
@@ -30,7 +45,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::syscall::{
-    EADDRNOTAVAIL, EAGAIN, EBUSY, EHOSTUNREACH, EINVAL, ENETUNREACH, ETIMEDOUT,
+    EADDRNOTAVAIL, EAGAIN, EBUSY, EHOSTUNREACH, EINVAL, EIO, ENOENT, ENETUNREACH,
+    ETIMEDOUT,
 };
 
 /// Ethernet ethertypes.
@@ -59,6 +75,19 @@ pub const DHCP_REQUEST: u8 = 3;
 pub const DHCP_ACK: u8 = 5;
 pub const DHCP_NAK: u8 = 6;
 
+/// DNS ports (RFC 1035): server 53; our client port is
+/// "RV" (0x5256), like the ping identifier.
+pub const DNS_SERVER_PORT: u16 = 53;
+pub const DNS_CLIENT_PORT: u16 = 0x5256;
+/// DNS record type A / class IN — the only query we send.
+pub const DNS_TYPE_A: u16 = 1;
+pub const DNS_CLASS_IN: u16 = 1;
+/// Longest DNS name we accept (RFC 1035 §2.3.4), without a
+/// trailing dot.
+pub const DNS_NAME_MAX: usize = 253;
+/// DNS retransmit interval, in ticks (2 s).
+pub const DNS_RETRY_TICKS: u64 = 200;
+
 /// ICMP types: 8 = echo request, 0 = echo reply.
 pub const ICMP_ECHO_REQUEST: u8 = 8;
 pub const ICMP_ECHO_REPLY: u8 = 0;
@@ -85,6 +114,43 @@ pub const fn ip4(a: u8, b: u8, c: u8, d: u8) -> u32 {
 
 /// The IPv4 broadcast address.
 pub const IP_BROADCAST: u32 = ip4(255, 255, 255, 255);
+
+/// Convert a kernel-order address (`ip4` order: first octet
+/// in the low byte) to the userspace order the net syscalls
+/// speak (first octet in the high byte — `10.0.2.15` is
+/// `0x0a00_020f`, as `rustv-proto` documents and the shell's
+/// `parse_ip` produces). The two orders differ by a byte
+/// swap, and the seam was unconverted until 2026-12-27:
+/// `net status` printed the lease reversed and every
+/// userspace `ping` was `-ENETUNREACH`, because each side's
+/// host tests were self-consistent and no test crossed the
+/// syscall boundary. Convert exactly once, at that boundary:
+/// `NetStatus::to_bytes` on the way out, `do_net_ping` /
+/// `do_net_dns_poll` in `syscall.rs`.
+pub const fn ip_to_user(ip: u32) -> u32 {
+    ip.swap_bytes()
+}
+
+/// Convert a userspace-order address (see [`ip_to_user`])
+/// to kernel `ip4` order.
+pub const fn ip_from_user(ip: u32) -> u32 {
+    ip.swap_bytes()
+}
+
+/// The next hop toward `dst` under the one default route:
+/// `dst` itself when on-link, else the lease `gateway`,
+/// else `None` (off-link, no gateway — `-ENETUNREACH`).
+/// The frame goes to the next hop's MAC; the IP
+/// destination stays `dst`.
+pub const fn next_hop(our_ip: u32, netmask: u32, gateway: u32, dst: u32) -> Option<u32> {
+    if dst & netmask == our_ip & netmask {
+        Some(dst)
+    } else if gateway != 0 {
+        Some(gateway)
+    } else {
+        None
+    }
+}
 
 /// Format an IPv4 address as dotted decimal.
 pub fn fmt_ip(ip: u32) -> String {
@@ -340,6 +406,135 @@ pub fn parse_dhcp(payload: &[u8], xid: u32) -> Option<DhcpReply> {
     Some(r)
 }
 
+/// Build a DNS A-record query for `name` (RFC 1035 §4.1):
+/// RD set, one question, type A class IN. A single trailing
+/// dot is accepted and stripped. `None` for a name we will
+/// not put on the wire: empty, over [`DNS_NAME_MAX`], an
+/// empty or over-63-byte label, or a label that does not
+/// start and end alphanumeric (interior `-`/`_` allowed).
+pub fn dns_query(id: u16, name: &str) -> Option<Vec<u8>> {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.is_empty() || name.len() > DNS_NAME_MAX {
+        return None;
+    }
+    let mut q = Vec::with_capacity(12 + name.len() + 6);
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
+    q.extend_from_slice(&1u16.to_be_bytes()); // qdcount
+    q.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // an/ns/ar counts
+    for label in name.split('.') {
+        let b = label.as_bytes();
+        if b.is_empty() || b.len() > 63 {
+            return None;
+        }
+        if !b[0].is_ascii_alphanumeric() || !b[b.len() - 1].is_ascii_alphanumeric() {
+            return None;
+        }
+        if !b
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
+        {
+            return None;
+        }
+        q.push(b.len() as u8);
+        q.extend_from_slice(b);
+    }
+    q.push(0); // root label
+    q.extend_from_slice(&DNS_TYPE_A.to_be_bytes());
+    q.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    Some(q)
+}
+
+/// Skip a (possibly compressed) DNS name at `pos`, returning
+/// the offset just past it. A compression pointer is
+/// terminal for skipping (its target is never followed), but
+/// the target must land inside the packet — a pointer into
+/// the void is malformed, not a name.
+fn dns_skip_name(payload: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let len = *payload.get(pos)? as usize;
+        match len & 0xc0 {
+            0 => {
+                if len == 0 {
+                    return Some(pos + 1);
+                }
+                pos += 1 + len;
+                if pos > payload.len() {
+                    return None;
+                }
+            }
+            0xc0 => {
+                let hi = (len & 0x3f) as usize;
+                let lo = *payload.get(pos + 1)? as usize;
+                if (hi << 8) | lo >= payload.len() {
+                    return None;
+                }
+                return Some(pos + 2);
+            }
+            _ => return None, // 0x40/0x80 label types: not ours
+        }
+    }
+}
+
+/// Parse a DNS response's UDP payload for transaction `id`.
+/// `None` = not ours or malformed (drop it, keep waiting —
+/// the DHCP rule). `Some(Err(errno))` = the server answered
+/// and the answer is a failure: `-ENOENT` for NXDOMAIN or a
+/// reply with no A record, `-EIO` for other rcodes and for
+/// truncation (TC — we have no TCP to retry over).
+/// `Some(Ok(ip))` = the first A record, kernel `ip4` order;
+/// CNAMEs and other types are skipped, so a CNAME chain
+/// that ends in an A record in the same reply resolves.
+pub fn parse_dns_response(payload: &[u8], id: u16) -> Option<Result<u32, i64>> {
+    if payload.len() < 12 {
+        return None;
+    }
+    if u16::from_be_bytes([payload[0], payload[1]]) != id {
+        return None;
+    }
+    let flags = u16::from_be_bytes([payload[2], payload[3]]);
+    if flags & 0x8000 == 0 {
+        return None; // QR clear: a query, not a response
+    }
+    if flags & 0x0200 != 0 {
+        return Some(Err(-EIO)); // TC: truncated, no TCP fallback
+    }
+    match flags & 0x000f {
+        0 => {}
+        3 => return Some(Err(-ENOENT)), // NXDOMAIN
+        _ => return Some(Err(-EIO)),
+    }
+    let qd = u16::from_be_bytes([payload[4], payload[5]]) as usize;
+    let an = u16::from_be_bytes([payload[6], payload[7]]) as usize;
+    let mut pos = 12;
+    for _ in 0..qd {
+        pos = dns_skip_name(payload, pos)?;
+        pos = pos.checked_add(4)?; // qtype + qclass
+        if pos > payload.len() {
+            return None;
+        }
+    }
+    for _ in 0..an {
+        pos = dns_skip_name(payload, pos)?;
+        if pos + 10 > payload.len() {
+            return None;
+        }
+        let typ = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
+        let class = u16::from_be_bytes([payload[pos + 2], payload[pos + 3]]);
+        let rdlen = u16::from_be_bytes([payload[pos + 8], payload[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > payload.len() {
+            return None;
+        }
+        if typ == DNS_TYPE_A && class == DNS_CLASS_IN && rdlen == 4 {
+            let r = &payload[pos..pos + 4];
+            return Some(Ok(u32::from_le_bytes([r[0], r[1], r[2], r[3]])));
+        }
+        pos += rdlen;
+    }
+    Some(Err(-ENOENT))
+}
+
 /// One ARP cache entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ArpEntry {
@@ -373,13 +568,22 @@ enum Dhcp {
         offered: u32,
         last_tx: u64,
     },
-    /// Lease held.
+    /// Lease held. `xid` is the transaction that bound it;
+    /// a renewal Request uses `xid + 1`. `bound_at` is the
+    /// tick the Ack landed; renewal starts at half the
+    /// lease, expiry at the full lease. `renewing`/`last_tx`
+    /// track the in-flight renewal's retransmits.
     Bound {
         ip: u32,
         netmask: u32,
         gateway: u32,
         dns: u32,
         lease_s: u32,
+        server: u32,
+        xid: u32,
+        bound_at: u64,
+        renewing: bool,
+        last_tx: u64,
     },
 }
 
@@ -388,9 +592,11 @@ enum Dhcp {
 enum Ping {
     /// Nothing running, nothing to report.
     Idle,
-    /// Echo not sent yet: waiting on ARP for `target`.
+    /// Echo not sent yet: waiting on ARP for `next_hop`
+    /// (the target itself on-link, else the gateway).
     ArpWait {
         target: u32,
+        next_hop: u32,
         seq: u16,
         since: u64,
         timeout_ticks: u64,
@@ -407,16 +613,53 @@ enum Ping {
     Done(i64),
 }
 
+/// The one DNS query in flight (or its just-finished
+/// result). The query bytes are kept so a retransmit sends
+/// the identical packet (same transaction id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Dns {
+    /// Nothing running, nothing to report.
+    Idle,
+    /// Query not sent yet: waiting on ARP for `next_hop`
+    /// (the server itself on-link, else the gateway).
+    ArpWait {
+        server: u32,
+        next_hop: u32,
+        id: u16,
+        query: Vec<u8>,
+        since: u64,
+        timeout_ticks: u64,
+    },
+    /// Query sent, waiting on the reply; retransmitted
+    /// every `DNS_RETRY_TICKS` until the timeout.
+    Waiting {
+        server: u32,
+        dst_mac: [u8; 6],
+        id: u16,
+        query: Vec<u8>,
+        since: u64,
+        last_tx: u64,
+        timeout_ticks: u64,
+    },
+    /// Finished: the resolved address (kernel `ip4` order,
+    /// as a positive i64) or a negative errno. Consumed
+    /// (back to `Idle`) by the next `dns_poll`.
+    Done(i64),
+}
+
 /// The network stack: our MAC, the DHCP lease, the ARP cache,
-/// and the one ping in flight. Created when the net device
-/// comes up; the DHCP client starts Discovering immediately.
+/// and the one ping / DNS query in flight. Created when the
+/// net device comes up; the DHCP client starts Discovering
+/// immediately.
 pub struct NetStack {
     mac: [u8; 6],
     dhcp: Dhcp,
     arp: [ArpEntry; ARP_CACHE_LEN],
     arp_next: usize,
     ping: Ping,
+    dns: Dns,
     seq: u16,
+    dns_id: u16,
     ip_id: u16,
 }
 
@@ -433,7 +676,13 @@ impl NetStack {
             arp: [ArpEntry::empty(); ARP_CACHE_LEN],
             arp_next: 0,
             ping: Ping::Idle,
+            dns: Dns::Idle,
             seq: 0,
+            // Seeded from the MAC so the first transaction id
+            // is not a constant an off-path sender can guess
+            // blind; it increments per query after that. The
+            // reply filter is source IP + port + id.
+            dns_id: u16::from_le_bytes([mac[4], mac[5]]),
             ip_id: 0,
         }
     }
@@ -547,8 +796,30 @@ impl NetStack {
         tx_out.push(eth_frame(dst_mac, self.mac, ETH_IPV4, &ip));
     }
 
-    /// Drive the timers: DHCP retransmits, the ARP wait, the
-    /// ping timeout. Called once per tick by the glue.
+    /// Send the DNS `query` to `server` (whose next-hop MAC
+    /// is `dst_mac` — the gateway's when the server is
+    /// off-link; the IP destination is the server either way).
+    fn send_dns(
+        &mut self,
+        server: u32,
+        dst_mac: [u8; 6],
+        query: &[u8],
+        tx_out: &mut Vec<Vec<u8>>,
+    ) {
+        let src = self.ip().unwrap_or(0);
+        let udp = udp_packet(
+            src,
+            server,
+            DNS_CLIENT_PORT,
+            DNS_SERVER_PORT,
+            self.next_ip_id(),
+            query,
+        );
+        tx_out.push(eth_frame(dst_mac, self.mac, ETH_IPV4, &udp));
+    }
+
+    /// Drive the timers: DHCP retransmits, the ARP waits, the
+    /// ping/DNS timeouts. Called once per tick by the glue.
     pub fn poll(&mut self, now: u64, tx_out: &mut Vec<Vec<u8>>) {
         match self.dhcp {
             Dhcp::Discovering { xid, last_tx } => {
@@ -576,7 +847,48 @@ impl NetStack {
                     };
                 }
             }
-            Dhcp::Bound { .. } => {}
+            Dhcp::Bound {
+                ip,
+                lease_s,
+                server,
+                xid,
+                bound_at,
+                renewing,
+                last_tx,
+                ..
+            } => {
+                // Ticks are 10 ms, so a lease of `lease_s`
+                // seconds is `lease_s * 100` ticks. lease_s
+                // 0 = server sent no option 51: no clock.
+                if lease_s > 0 {
+                    let lease_ticks = lease_s as u64 * 100;
+                    let elapsed = now.wrapping_sub(bound_at);
+                    if elapsed >= lease_ticks {
+                        // Expired unrenewed: the address is
+                        // no longer ours. Start over, and
+                        // Discover now rather than next retry.
+                        let xid = xid.wrapping_add(1);
+                        self.send_discover(xid, tx_out);
+                        self.dhcp = Dhcp::Discovering {
+                            xid,
+                            last_tx: now,
+                        };
+                    } else if elapsed >= lease_ticks / 2
+                        && (!renewing
+                            || now.wrapping_sub(last_tx) >= DHCP_RETRY_TICKS)
+                    {
+                        // T1: re-Request the same address.
+                        self.send_request(xid.wrapping_add(1), server, ip, tx_out);
+                        if let Dhcp::Bound {
+                            renewing, last_tx, ..
+                        } = &mut self.dhcp
+                        {
+                            *renewing = true;
+                            *last_tx = now;
+                        }
+                    }
+                }
+            }
         }
         match self.ping {
             Ping::ArpWait { since, .. } if now.wrapping_sub(since) >= ARP_TIMEOUT_TICKS => {
@@ -590,6 +902,42 @@ impl NetStack {
                 self.ping = Ping::Done(-ETIMEDOUT);
             }
             _ => {}
+        }
+        // DNS timers, same shape as ping's, plus the UDP
+        // retransmit ping does not need (ICMP is one shot;
+        // a dropped DNS datagram should not cost the whole
+        // timeout).
+        let dns_action = match &self.dns {
+            Dns::ArpWait { since, .. }
+                if now.wrapping_sub(*since) >= ARP_TIMEOUT_TICKS =>
+            {
+                Some(Dns::Done(-EHOSTUNREACH))
+            }
+            Dns::Waiting {
+                since,
+                timeout_ticks,
+                ..
+            } if now.wrapping_sub(*since) >= *timeout_ticks => {
+                Some(Dns::Done(-ETIMEDOUT))
+            }
+            Dns::Waiting {
+                server,
+                dst_mac,
+                query,
+                last_tx,
+                ..
+            } if now.wrapping_sub(*last_tx) >= DNS_RETRY_TICKS => {
+                let (server, dst_mac, query) = (*server, *dst_mac, query.clone());
+                self.send_dns(server, dst_mac, &query, tx_out);
+                if let Dns::Waiting { last_tx, .. } = &mut self.dns {
+                    *last_tx = now;
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(done) = dns_action {
+            self.dns = done;
         }
     }
 
@@ -637,12 +985,13 @@ impl NetStack {
                 // Reply: does it resolve the ping's ARP wait?
                 if let Ping::ArpWait {
                     target,
+                    next_hop,
                     seq,
                     timeout_ticks,
                     ..
                 } = self.ping
                 {
-                    if spa == target {
+                    if spa == next_hop {
                         self.ping = Ping::Waiting {
                             target,
                             seq,
@@ -651,6 +1000,35 @@ impl NetStack {
                         };
                         self.send_echo(target, sha, seq, tx_out);
                     }
+                }
+                // ...or the DNS query's?
+                let dns_wait = match &self.dns {
+                    Dns::ArpWait {
+                        server,
+                        next_hop,
+                        id,
+                        query,
+                        timeout_ticks,
+                        ..
+                    } if spa == *next_hop => Some((
+                        *server,
+                        *id,
+                        query.clone(),
+                        *timeout_ticks,
+                    )),
+                    _ => None,
+                };
+                if let Some((server, id, query, timeout_ticks)) = dns_wait {
+                    self.send_dns(server, sha, &query, tx_out);
+                    self.dns = Dns::Waiting {
+                        server,
+                        dst_mac: sha,
+                        id,
+                        query,
+                        since: now,
+                        last_tx: now,
+                        timeout_ticks,
+                    };
                 }
             }
             1 => {
@@ -702,8 +1080,21 @@ impl NetStack {
         }
         let src = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
         let dst = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
-        // Learn the sender (any IPv4 frame teaches us).
-        self.arp_learn(src, src_mac, now);
+        // Learn the sender — but only an on-link sender's
+        // MAC is its own. An off-link frame arrives with the
+        // gateway's Ethernet source; learning src -> gateway
+        // MAC would poison the cache with a route disguised
+        // as a host entry (and a later on-link move of that
+        // address would keep sending to the gateway). While
+        // unbound there is no subnet to judge by, and the
+        // DHCP server's MAC is worth learning.
+        let on_link = match self.lease() {
+            Some((our_ip, netmask, _, _)) => src & netmask == our_ip & netmask,
+            None => true,
+        };
+        if on_link {
+            self.arp_learn(src, src_mac, now);
+        }
         let our_ip = self.ip();
         let payload = &pkt[IP_HDR_LEN..total];
         match pkt[9] {
@@ -715,13 +1106,13 @@ impl NetStack {
                 }
             }
             IP_PROTO_UDP => {
-                // DHCP is the only UDP the stack speaks, and a
-                // server may unicast the Offer/Ack to the
-                // address it is offering — an address we do not
-                // own yet. So UDP to port 68 passes regardless
-                // of the destination IP; the xid match in
-                // `parse_dhcp` is the real filter. Any other
-                // UDP must be for us.
+                // A DHCP server may unicast the Offer/Ack to
+                // the address it is offering — an address we
+                // do not own yet. So UDP to port 68 passes
+                // regardless of the destination IP; the xid
+                // match in `parse_dhcp` is the real filter.
+                // Any other UDP (DNS replies included) must
+                // be for us.
                 let dhcp_port = payload.len() >= 4
                     && u16::from_be_bytes([payload[2], payload[3]]) == DHCP_CLIENT_PORT;
                 if dhcp_port || Some(dst) == our_ip || dst == IP_BROADCAST {
@@ -753,7 +1144,15 @@ impl NetStack {
                         self.next_ip_id(),
                         &reply,
                     );
-                    if let Some(dmac) = self.arp_lookup(src, now) {
+                    // Reply via the next hop toward the
+                    // requester (the gateway for an off-link
+                    // requester, whose own MAC we never see).
+                    let hop = self
+                        .lease()
+                        .and_then(|(our_ip, netmask, gateway, _)| {
+                            next_hop(our_ip, netmask, gateway, src)
+                        });
+                    if let Some(dmac) = hop.and_then(|h| self.arp_lookup(h, now)) {
                         tx_out.push(eth_frame(dmac, self.mac, ETH_IPV4, &ip));
                     }
                 }
@@ -779,23 +1178,54 @@ impl NetStack {
         }
     }
 
-    fn rx_udp(&mut self, _src: u32, _dst: u32, payload: &[u8], now: u64, tx_out: &mut Vec<Vec<u8>>) {
+    fn rx_udp(&mut self, src: u32, _dst: u32, payload: &[u8], now: u64, tx_out: &mut Vec<Vec<u8>>) {
         if payload.len() < UDP_HDR_LEN {
             return;
         }
         let src_port = u16::from_be_bytes([payload[0], payload[1]]);
         let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
-        if src_port != DHCP_SERVER_PORT || dst_port != DHCP_CLIENT_PORT {
-            return;
-        }
         let udp_len = u16::from_be_bytes([payload[4], payload[5]]) as usize;
         if udp_len < UDP_HDR_LEN || udp_len > payload.len() {
             return;
         }
-        let dhcp = &payload[UDP_HDR_LEN..udp_len];
+        let body = &payload[UDP_HDR_LEN..udp_len];
+        match (src_port, dst_port) {
+            (DHCP_SERVER_PORT, DHCP_CLIENT_PORT) => {
+                self.rx_dhcp(body, now, tx_out)
+            }
+            (DNS_SERVER_PORT, DNS_CLIENT_PORT) => self.rx_dns(src, body),
+            _ => {}
+        }
+    }
+
+    /// A DNS reply: only the server we asked, only the
+    /// transaction we sent (see `parse_dns_response`).
+    fn rx_dns(&mut self, src: u32, payload: &[u8]) {
+        let Dns::Waiting { server, id, .. } = self.dns else {
+            return;
+        };
+        if src != server {
+            return;
+        }
+        if let Some(result) = parse_dns_response(payload, id) {
+            self.dns = Dns::Done(match result {
+                Ok(ip) => ip as i64,
+                Err(e) => e,
+            });
+        }
+    }
+
+    fn rx_dhcp(&mut self, dhcp: &[u8], now: u64, tx_out: &mut Vec<Vec<u8>>) {
         let xid = match self.dhcp {
             Dhcp::Discovering { xid, .. } => xid,
             Dhcp::Requesting { xid, .. } => xid,
+            // Bound: only a renewal in flight expects a
+            // reply, under the renewal xid (bind xid + 1).
+            Dhcp::Bound {
+                xid,
+                renewing: true,
+                ..
+            } => xid.wrapping_add(1),
             Dhcp::Bound { .. } => return,
         };
         let Some(reply) = parse_dhcp(dhcp, xid) else {
@@ -811,18 +1241,83 @@ impl NetStack {
                     last_tx: now,
                 };
             }
-            (Dhcp::Requesting { .. }, DHCP_ACK) => {
+            (Dhcp::Requesting { xid, .. }, DHCP_ACK) => {
                 self.dhcp = Dhcp::Bound {
                     ip: reply.yiaddr,
                     netmask: reply.netmask,
                     gateway: reply.gateway,
                     dns: reply.dns,
                     lease_s: reply.lease_s,
+                    server: reply.server,
+                    xid,
+                    bound_at: now,
+                    renewing: false,
+                    last_tx: now,
                 };
             }
             (Dhcp::Requesting { xid, .. }, DHCP_NAK) => {
                 self.dhcp = Dhcp::Discovering {
                     xid: xid.wrapping_add(1),
+                    last_tx: now.wrapping_sub(DHCP_RETRY_TICKS),
+                };
+            }
+            (
+                Dhcp::Bound {
+                    ip,
+                    netmask,
+                    gateway,
+                    dns,
+                    lease_s,
+                    server,
+                    xid,
+                    renewing: true,
+                    ..
+                },
+                DHCP_ACK,
+            ) => {
+                // Renewal Ack: rebind with a fresh clock.
+                // Fields the Ack omitted (0) keep their
+                // bound values instead of being wiped.
+                self.dhcp = Dhcp::Bound {
+                    ip: if reply.yiaddr != 0 { reply.yiaddr } else { ip },
+                    netmask: if reply.netmask != 0 {
+                        reply.netmask
+                    } else {
+                        netmask
+                    },
+                    gateway: if reply.gateway != 0 {
+                        reply.gateway
+                    } else {
+                        gateway
+                    },
+                    dns: if reply.dns != 0 { reply.dns } else { dns },
+                    lease_s: if reply.lease_s != 0 {
+                        reply.lease_s
+                    } else {
+                        lease_s
+                    },
+                    server: if reply.server != 0 {
+                        reply.server
+                    } else {
+                        server
+                    },
+                    xid: xid.wrapping_add(1),
+                    bound_at: now,
+                    renewing: false,
+                    last_tx: now,
+                };
+            }
+            (
+                Dhcp::Bound {
+                    xid,
+                    renewing: true,
+                    ..
+                },
+                DHCP_NAK,
+            ) => {
+                // Renewal refused: the address is gone.
+                self.dhcp = Dhcp::Discovering {
+                    xid: xid.wrapping_add(2),
                     last_tx: now.wrapping_sub(DHCP_RETRY_TICKS),
                 };
             }
@@ -835,7 +1330,8 @@ impl NetStack {
     /// its ARP resolution) is under way, or a negative errno:
     /// `-EADDRNOTAVAIL` with no lease yet, `-EBUSY` while a
     /// ping is already in flight, `-ENETUNREACH` for an
-    /// off-link target (M8 has no routing table).
+    /// off-link target with no gateway in the lease to
+    /// reach it through (the one default route).
     pub fn ping_start(
         &mut self,
         target: u32,
@@ -843,19 +1339,19 @@ impl NetStack {
         now: u64,
         tx_out: &mut Vec<Vec<u8>>,
     ) -> i64 {
-        let Some((our_ip, netmask, _, _)) = self.lease() else {
+        let Some((our_ip, netmask, gateway, _)) = self.lease() else {
             return -EADDRNOTAVAIL;
         };
         if !matches!(self.ping, Ping::Idle | Ping::Done(_)) {
             return -EBUSY;
         }
-        if target & netmask != our_ip & netmask {
+        let Some(hop) = next_hop(our_ip, netmask, gateway, target) else {
             return -ENETUNREACH;
-        }
+        };
         let timeout_ticks = ((timeout_ms as u64) / 10).clamp(10, 3000);
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
-        if let Some(dmac) = self.arp_lookup(target, now) {
+        if let Some(dmac) = self.arp_lookup(hop, now) {
             self.send_echo(target, dmac, seq, tx_out);
             self.ping = Ping::Waiting {
                 target,
@@ -864,10 +1360,11 @@ impl NetStack {
                 timeout_ticks,
             };
         } else {
-            let req = arp_packet(1, self.mac, our_ip, [0; 6], target);
+            let req = arp_packet(1, self.mac, our_ip, [0; 6], hop);
             tx_out.push(eth_frame(ETH_BROADCAST, self.mac, ETH_ARP, &req));
             self.ping = Ping::ArpWait {
                 target,
+                next_hop: hop,
                 seq,
                 since: now,
                 timeout_ticks,
@@ -888,6 +1385,85 @@ impl NetStack {
             Ping::ArpWait { .. } | Ping::Waiting { .. } => -EAGAIN,
             Ping::Done(v) => {
                 self.ping = Ping::Idle;
+                v
+            }
+        }
+    }
+
+    /// Start a DNS A-record query for `name` to the lease's
+    /// DNS server, with `timeout_ms` (clamped to
+    /// 100 ms..30 s). Returns 0 when the query (or its ARP
+    /// resolution) is under way, or a negative errno:
+    /// `-EADDRNOTAVAIL` with no lease or no DNS server in
+    /// the lease, `-EBUSY` while a query is in flight,
+    /// `-EINVAL` for a name we will not put on the wire,
+    /// `-ENETUNREACH` for an off-link server with no gateway
+    /// in the lease to reach it through.
+    pub fn dns_start(
+        &mut self,
+        name: &str,
+        timeout_ms: u32,
+        now: u64,
+        tx_out: &mut Vec<Vec<u8>>,
+    ) -> i64 {
+        let Some((our_ip, netmask, gateway, server)) = self.lease() else {
+            return -EADDRNOTAVAIL;
+        };
+        if server == 0 {
+            return -EADDRNOTAVAIL;
+        }
+        if matches!(self.dns, Dns::ArpWait { .. } | Dns::Waiting { .. }) {
+            return -EBUSY;
+        }
+        self.dns_id = self.dns_id.wrapping_add(1);
+        let id = self.dns_id;
+        let Some(query) = dns_query(id, name) else {
+            return -EINVAL;
+        };
+        let Some(next_hop) = next_hop(our_ip, netmask, gateway, server) else {
+            return -ENETUNREACH;
+        };
+        let timeout_ticks = ((timeout_ms as u64) / 10).clamp(10, 3000);
+        if let Some(dmac) = self.arp_lookup(next_hop, now) {
+            self.send_dns(server, dmac, &query, tx_out);
+            self.dns = Dns::Waiting {
+                server,
+                dst_mac: dmac,
+                id,
+                query,
+                since: now,
+                last_tx: now,
+                timeout_ticks,
+            };
+        } else {
+            let req = arp_packet(1, self.mac, our_ip, [0; 6], next_hop);
+            tx_out.push(eth_frame(ETH_BROADCAST, self.mac, ETH_ARP, &req));
+            self.dns = Dns::ArpWait {
+                server,
+                next_hop,
+                id,
+                query,
+                since: now,
+                timeout_ticks,
+            };
+        }
+        0
+    }
+
+    /// Poll the DNS query in flight: `-EAGAIN` while it is
+    /// still running, the resolved address (kernel `ip4`
+    /// order, as a positive i64 — the syscall layer converts
+    /// to userspace order) when the reply arrived, a
+    /// negative errno when it failed (`-ENOENT`,
+    /// `-ETIMEDOUT`, `-EHOSTUNREACH`, `-EIO`), `-EINVAL`
+    /// when no query has ever started. A finished result is
+    /// consumed, like `ping_poll`'s.
+    pub fn dns_poll(&mut self, _now: u64) -> i64 {
+        match self.dns {
+            Dns::Idle => -EINVAL,
+            Dns::ArpWait { .. } | Dns::Waiting { .. } => -EAGAIN,
+            Dns::Done(v) => {
+                self.dns = Dns::Idle;
                 v
             }
         }
@@ -925,16 +1501,19 @@ pub const NET_STATUS_BOUND: u32 = 2;
 impl NetStatus {
     /// The 28-byte wire form `SYS_NET_STATUS` copies to the
     /// caller: the `repr(C)` layout above, fields little-endian
-    /// (the target's native order, so the bytes match a raw
-    /// struct copy — written out field by field so the kernel
-    /// needs no unsafe to produce them).
+    /// (the target's native order — written out field by field
+    /// so the kernel needs no unsafe to produce them). The
+    /// address fields cross the syscall seam here: this struct
+    /// holds kernel `ip4` order, userspace reads
+    /// first-octet-high order, so each address is swapped
+    /// before encoding (see [`ip_to_user`]).
     pub fn to_bytes(&self) -> [u8; 28] {
         let mut out = [0u8; 28];
         out[0..4].copy_from_slice(&self.flags.to_le_bytes());
-        out[4..8].copy_from_slice(&self.ip.to_le_bytes());
-        out[8..12].copy_from_slice(&self.netmask.to_le_bytes());
-        out[12..16].copy_from_slice(&self.gateway.to_le_bytes());
-        out[16..20].copy_from_slice(&self.dns.to_le_bytes());
+        out[4..8].copy_from_slice(&ip_to_user(self.ip).to_le_bytes());
+        out[8..12].copy_from_slice(&ip_to_user(self.netmask).to_le_bytes());
+        out[12..16].copy_from_slice(&ip_to_user(self.gateway).to_le_bytes());
+        out[16..20].copy_from_slice(&ip_to_user(self.dns).to_le_bytes());
         out[20..26].copy_from_slice(&self.mac);
         out[26..28].copy_from_slice(&self._reserved);
         out
@@ -996,21 +1575,27 @@ mod tests {
         /// Drive the DHCP exchange against the fake server and
         /// assert the lease binds.
         fn bind(&mut self) {
+            self.bind_with_dns(SERVER_IP);
+        }
+
+        /// `bind`, with the lease's DNS server set to `dns`
+        /// (0 = the server offered none).
+        fn bind_with_dns(&mut self, dns: u32) {
             self.poll(0);
             let frames = self.take_out();
             assert_eq!(frames.len(), 1, "first poll sends one Discover");
             let xid = dhcp_xid_of(&frames[0]);
-            let offer = dhcp_reply_frame(xid, DHCP_OFFER, OFFERED_IP, SERVER_IP);
+            let offer = dhcp_reply_frame_dns(xid, DHCP_OFFER, OFFERED_IP, SERVER_IP, dns);
             self.rx(&offer, 10);
             let frames = self.take_out();
             assert_eq!(frames.len(), 1, "Offer draws one Request");
-            let ack = dhcp_reply_frame(xid, DHCP_ACK, OFFERED_IP, SERVER_IP);
+            let ack = dhcp_reply_frame_dns(xid, DHCP_ACK, OFFERED_IP, SERVER_IP, dns);
             self.rx(&ack, 20);
             assert!(self.stack.bound(), "Ack binds the lease");
             assert_eq!(self.stack.ip(), Some(OFFERED_IP));
             assert_eq!(
                 self.stack.lease(),
-                Some((OFFERED_IP, ip4(255, 255, 255, 0), SERVER_IP, SERVER_IP))
+                Some((OFFERED_IP, ip4(255, 255, 255, 0), SERVER_IP, dns))
             );
         }
     }
@@ -1022,8 +1607,20 @@ mod tests {
     }
 
     /// A fake DHCP server reply (Offer/Ack/Nak) as a full
-    /// Ethernet frame from the server.
+    /// Ethernet frame from the server, DNS = the server.
     fn dhcp_reply_frame(xid: u32, msg_type: u8, yiaddr: u32, server: u32) -> Vec<u8> {
+        dhcp_reply_frame_dns(xid, msg_type, yiaddr, server, server)
+    }
+
+    /// `dhcp_reply_frame` with an explicit DNS option
+    /// (0 = option 6 omitted entirely).
+    fn dhcp_reply_frame_dns(
+        xid: u32,
+        msg_type: u8,
+        yiaddr: u32,
+        server: u32,
+        dns: u32,
+    ) -> Vec<u8> {
         let mut m = vec![0u8; 240];
         m[0] = 2; // op: bootreply
         m[1] = 1;
@@ -1043,8 +1640,10 @@ mod tests {
         opts.extend_from_slice(&ip4(255, 255, 255, 0).to_le_bytes());
         opts.extend_from_slice(&[3, 4]);
         opts.extend_from_slice(&server.to_le_bytes());
-        opts.extend_from_slice(&[6, 4]);
-        opts.extend_from_slice(&server.to_le_bytes());
+        if dns != 0 {
+            opts.extend_from_slice(&[6, 4]);
+            opts.extend_from_slice(&dns.to_le_bytes());
+        }
         opts.push(255);
         m.extend_from_slice(&opts);
         m.resize(DHCP_MIN_LEN, 0);
@@ -1189,13 +1788,95 @@ mod tests {
     }
 
     #[test]
-    fn ping_off_link_is_unreachable() {
+    fn next_hop_is_the_one_default_route() {
+        let (our, mask, gw) = (ip4(10, 0, 2, 15), ip4(255, 255, 255, 0), ip4(10, 0, 2, 2));
+        assert_eq!(next_hop(our, mask, gw, ip4(10, 0, 2, 3)), Some(ip4(10, 0, 2, 3)));
+        assert_eq!(next_hop(our, mask, gw, ip4(8, 8, 8, 8)), Some(gw));
+        assert_eq!(next_hop(our, mask, 0, ip4(8, 8, 8, 8)), None);
+        assert_eq!(next_hop(our, mask, 0, ip4(10, 0, 2, 3)), Some(ip4(10, 0, 2, 3)));
+    }
+
+    #[test]
+    fn ping_off_link_goes_via_the_gateway() {
+        // The address `resolve` returns is usually off-link:
+        // the echo's frame MAC is the gateway's (learned from
+        // DHCP), the IP destination stays the target, and the
+        // reply — IP source the target, Ethernet source the
+        // gateway — completes the ping without poisoning the
+        // ARP cache with target -> gateway-MAC.
         let mut h = Harness::new();
         h.bind();
-        let r = h
-            .stack
-            .ping_start(ip4(8, 8, 8, 8), 1000, 30, &mut h.out);
-        assert_eq!(r, -ENETUNREACH);
+        let target = ip4(93, 184, 216, 34);
+        assert_eq!(h.stack.ping_start(target, 1000, 30, &mut h.out), 0);
+        let frames = h.take_out();
+        assert_eq!(frames.len(), 1, "echo out at once, no ARP");
+        assert_eq!(&frames[0][0..6], &SERVER_MAC, "gateway MAC");
+        let ip = &frames[0][ETH_HDR_LEN..];
+        assert_eq!(
+            u32::from_le_bytes([ip[16], ip[17], ip[18], ip[19]]),
+            target,
+            "IP destination is the target"
+        );
+        let reply = echo_reply_frame(&frames[0]);
+        h.rx(&reply, 35);
+        assert_eq!(h.stack.ping_poll(35), 50);
+        assert_eq!(h.stack.arp_lookup(target, 35), None, "no cache poison");
+        assert_eq!(h.stack.arp_lookup(SERVER_IP, 35), Some(SERVER_MAC));
+    }
+
+    #[test]
+    fn ping_off_link_arps_for_the_gateway_not_the_target() {
+        // Gateway MAC expired from the cache: the ARP wait is
+        // for the gateway, and its reply releases the echo to
+        // the off-link target.
+        let mut h = Harness::new();
+        h.bind();
+        let target = ip4(8, 8, 8, 8);
+        let now = 30 + ARP_EXPIRE_TICKS;
+        assert_eq!(h.stack.ping_start(target, 1000, now, &mut h.out), 0);
+        let frames = h.take_out();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(u16::from_be_bytes([frames[0][12], frames[0][13]]), ETH_ARP);
+        let tpa = u32::from_le_bytes([
+            frames[0][ETH_HDR_LEN + 24],
+            frames[0][ETH_HDR_LEN + 25],
+            frames[0][ETH_HDR_LEN + 26],
+            frames[0][ETH_HDR_LEN + 27],
+        ]);
+        assert_eq!(tpa, SERVER_IP, "ARP asks for the gateway");
+        // A reply for the target itself does not release it...
+        h.rx(&arp_reply_frame([0x52, 0x54, 0, 0x12, 0x34, 0x99], target), now + 5);
+        assert!(h.take_out().is_empty());
+        assert_eq!(h.stack.ping_poll(now + 5), -EAGAIN);
+        // ...the gateway's does.
+        h.rx(&arp_reply_frame(SERVER_MAC, SERVER_IP), now + 10);
+        let frames = h.take_out();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(&frames[0][0..6], &SERVER_MAC);
+        let reply = echo_reply_frame(&frames[0]);
+        h.rx(&reply, now + 15);
+        assert_eq!(h.stack.ping_poll(now + 15), 50);
+    }
+
+    #[test]
+    fn icmp_request_from_off_link_is_answered_via_gateway() {
+        let mut h = Harness::new();
+        h.bind();
+        let req_icmp = icmp_echo(ICMP_ECHO_REQUEST, 0x1234, 7, b"probe");
+        let pkt = ipv4_packet(ip4(8, 8, 4, 4), OFFERED_IP, IP_PROTO_ICMP, 3, &req_icmp);
+        // Arrives with the gateway's Ethernet source.
+        let frame = eth_frame(OUR_MAC, SERVER_MAC, ETH_IPV4, &pkt);
+        h.rx(&frame, 50);
+        let frames = h.take_out();
+        assert_eq!(frames.len(), 1, "one echo reply");
+        assert_eq!(&frames[0][0..6], &SERVER_MAC, "reply via gateway MAC");
+        let ip = &frames[0][ETH_HDR_LEN..];
+        assert_eq!(
+            u32::from_le_bytes([ip[16], ip[17], ip[18], ip[19]]),
+            ip4(8, 8, 4, 4),
+            "IP destination is the requester"
+        );
+        assert_eq!(h.stack.arp_lookup(ip4(8, 8, 4, 4), 50), None, "no cache poison");
     }
 
     #[test]
@@ -1319,12 +2000,16 @@ mod tests {
         assert_eq!(s.mac, OUR_MAC);
         // `to_bytes` is the wire form: fields little-endian at
         // their `repr(C)` offsets, MAC at 20, reserved zero.
+        // The struct holds kernel `ip4` order; the bytes hold
+        // the userspace order (first octet high), so a reader
+        // doing `u32::from_le_bytes` gets 0x0a00_020f for
+        // 10.0.2.15 — the seam the shell's `parse_ip` speaks.
         let b = NetStatus {
             flags: 3,
-            ip: 0x0a00_020f,
-            netmask: 0xffff_ff00,
-            gateway: 0x0a00_0202,
-            dns: 0x0a00_0203,
+            ip: ip4(10, 0, 2, 15),
+            netmask: ip4(255, 255, 255, 0),
+            gateway: ip4(10, 0, 2, 2),
+            dns: ip4(10, 0, 2, 3),
             mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
             _reserved: [0, 0],
         }
@@ -1347,5 +2032,281 @@ mod tests {
         assert_eq!(s.ip, OFFERED_IP);
         assert_eq!(s.gateway, SERVER_IP);
         assert_eq!(s.dns, SERVER_IP);
+    }
+
+    // The fixture lease is 3600 s bound at tick 20, so T1
+    // (half lease) is tick 20 + 180_000 and expiry is tick
+    // 20 + 360_000 (100 ticks per second).
+    #[test]
+    fn dhcp_renews_at_half_lease_and_ack_rebinds() {
+        let mut h = Harness::new();
+        h.bind();
+        // Before T1: silence.
+        h.poll(180_019);
+        assert!(h.take_out().is_empty(), "no renewal before T1");
+        // At T1: one renewal Request, lease still held.
+        h.poll(180_020);
+        let frames = h.take_out();
+        assert_eq!(frames.len(), 1, "T1 sends one renewal Request");
+        assert!(h.stack.bound(), "address kept while renewing");
+        assert_eq!(h.stack.ip(), Some(OFFERED_IP));
+        // No retransmit inside the retry interval...
+        h.poll(180_020 + DHCP_RETRY_TICKS - 1);
+        assert!(h.take_out().is_empty(), "renewal waits out the retry");
+        // ...but one after it, same renewal xid.
+        h.poll(180_020 + DHCP_RETRY_TICKS);
+        let frames = h.take_out();
+        assert_eq!(frames.len(), 1, "renewal retransmits after 2 s");
+        let xid = dhcp_xid_of(&frames[0]);
+        // Ack rebinds and restarts the clock: the next T1
+        // is a half lease after this Ack, not the old one.
+        let ack = dhcp_reply_frame(xid, DHCP_ACK, OFFERED_IP, SERVER_IP);
+        h.rx(&ack, 180_500);
+        assert!(h.stack.bound());
+        h.poll(180_500 + 179_999);
+        assert!(h.take_out().is_empty(), "clock restarted at renewal Ack");
+        h.poll(180_500 + 180_000);
+        assert_eq!(h.take_out().len(), 1, "second T1 renews again");
+    }
+
+    #[test]
+    fn dhcp_lease_expiry_without_ack_rediscovers() {
+        let mut h = Harness::new();
+        h.bind();
+        // T1 renewal goes unanswered...
+        h.poll(180_020);
+        assert_eq!(h.take_out().len(), 1);
+        // ...and at full expiry the address is dropped and
+        // a Discover goes out in the same poll.
+        h.poll(360_020);
+        assert!(!h.stack.bound(), "expired lease is not kept");
+        assert_eq!(h.stack.ip(), None);
+        assert_eq!(h.take_out().len(), 1, "expiry sends a Discover");
+    }
+
+    #[test]
+    fn dhcp_renewal_nak_drops_the_lease() {
+        let mut h = Harness::new();
+        h.bind();
+        h.poll(180_020);
+        let frames = h.take_out();
+        assert_eq!(frames.len(), 1);
+        let xid = dhcp_xid_of(&frames[0]);
+        let nak = dhcp_reply_frame(xid, DHCP_NAK, OFFERED_IP, SERVER_IP);
+        h.rx(&nak, 180_100);
+        assert!(!h.stack.bound(), "Nak drops the lease at once");
+        // Back to Discovering: the next poll Discovers.
+        h.poll(180_100);
+        assert_eq!(h.take_out().len(), 1, "Discover after renewal Nak");
+    }
+
+    #[test]
+    fn ip_user_order_is_the_shells_parse_ip_order() {
+        // The syscall seam, pinned: userspace `parse_ip`
+        // ("10.0.2.2") produces 0x0a00_0202, and the kernel
+        // must read that as ip4(10, 0, 2, 2) — and hand
+        // addresses back in the same order.
+        assert_eq!(ip_from_user(0x0a00_0202), ip4(10, 0, 2, 2));
+        assert_eq!(ip_to_user(ip4(10, 0, 2, 15)), 0x0a00_020f);
+        assert_eq!(ip_to_user(ip_from_user(0xc0a8_0101)), 0xc0a8_0101);
+    }
+
+    #[test]
+    fn dns_query_has_the_right_shape() {
+        let q = dns_query(0x1234, "example.com").expect("valid name");
+        assert_eq!(u16::from_be_bytes([q[0], q[1]]), 0x1234);
+        assert_eq!(u16::from_be_bytes([q[2], q[3]]), 0x0100); // RD
+        assert_eq!(u16::from_be_bytes([q[4], q[5]]), 1); // qdcount
+        assert_eq!(&q[12..], b"\x07example\x03com\x00\x00\x01\x00\x01");
+        // A trailing dot is the same name.
+        assert_eq!(dns_query(0x1234, "example.com."), Some(q));
+        for bad in [
+            "",
+            ".",
+            "example..com",
+            "-bad.com",
+            "bad-.com",
+            "exa mple.com",
+            "example.com!",
+        ] {
+            assert!(dns_query(1, bad).is_none(), "{bad:?} rejected");
+        }
+        let long_label = "a".repeat(64);
+        assert!(dns_query(1, &long_label).is_none(), "label over 63 rejected");
+    }
+
+    /// A fake DNS response payload: the question echoed,
+    /// then `answers` raw resource records appended.
+    fn dns_response(id: u16, flags: u16, ancount: u16, answers: &[u8]) -> Vec<u8> {
+        let mut m = Vec::new();
+        m.extend_from_slice(&id.to_be_bytes());
+        m.extend_from_slice(&flags.to_be_bytes());
+        m.extend_from_slice(&1u16.to_be_bytes()); // qdcount
+        m.extend_from_slice(&ancount.to_be_bytes());
+        m.extend_from_slice(&[0, 0, 0, 0]);
+        m.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+        m.extend_from_slice(answers);
+        m
+    }
+
+    /// One answer record with a compression pointer back to
+    /// the question name (offset 12).
+    fn dns_answer(typ: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut a = vec![0xc0, 0x0c];
+        a.extend_from_slice(&typ.to_be_bytes());
+        a.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        a.extend_from_slice(&300u32.to_be_bytes()); // TTL
+        a.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        a.extend_from_slice(rdata);
+        a
+    }
+
+    #[test]
+    fn dns_response_parses_a_with_compression() {
+        let m = dns_response(0x1234, 0x8180, 1, &dns_answer(1, &[93, 184, 216, 34]));
+        assert_eq!(
+            parse_dns_response(&m, 0x1234),
+            Some(Ok(ip4(93, 184, 216, 34)))
+        );
+        assert_eq!(parse_dns_response(&m, 0x1235), None, "wrong id dropped");
+        assert_eq!(parse_dns_response(&m[..20], 0x1234), None, "truncated dropped");
+        // A query (QR clear) is not a response.
+        let q = dns_response(0x1234, 0x0100, 0, &[]);
+        assert_eq!(parse_dns_response(&q, 0x1234), None);
+    }
+
+    #[test]
+    fn dns_response_skips_cname_and_names_failures() {
+        // CNAME first, A second: the A wins.
+        let mut answers = dns_answer(5, b"\x03www\xc0\x0c");
+        answers.extend_from_slice(&dns_answer(1, &[10, 0, 2, 99]));
+        let m = dns_response(7, 0x8180, 2, &answers);
+        assert_eq!(parse_dns_response(&m, 7), Some(Ok(ip4(10, 0, 2, 99))));
+        // NXDOMAIN and no-A are -ENOENT; SERVFAIL and TC -EIO.
+        let nx = dns_response(7, 0x8183, 0, &[]);
+        assert_eq!(parse_dns_response(&nx, 7), Some(Err(-ENOENT)));
+        let empty = dns_response(7, 0x8180, 0, &[]);
+        assert_eq!(parse_dns_response(&empty, 7), Some(Err(-ENOENT)));
+        let servfail = dns_response(7, 0x8182, 0, &[]);
+        assert_eq!(parse_dns_response(&servfail, 7), Some(Err(-EIO)));
+        let truncated = dns_response(7, 0x8380, 0, &[]);
+        assert_eq!(parse_dns_response(&truncated, 7), Some(Err(-EIO)));
+    }
+
+    #[test]
+    fn dns_needs_a_lease_and_a_dns_server() {
+        let mut h = Harness::new();
+        assert_eq!(
+            h.stack.dns_start("example.com", 5000, 0, &mut h.out),
+            -EADDRNOTAVAIL,
+            "no lease yet"
+        );
+        assert_eq!(h.stack.dns_poll(0), -EINVAL, "nothing started");
+        let mut h = Harness::new();
+        h.bind_with_dns(0);
+        assert_eq!(
+            h.stack.dns_start("example.com", 5000, 30, &mut h.out),
+            -EADDRNOTAVAIL,
+            "lease carried no DNS server"
+        );
+        let mut h = Harness::new();
+        h.bind();
+        assert_eq!(
+            h.stack.dns_start("bad name!", 5000, 30, &mut h.out),
+            -EINVAL,
+            "name we will not put on the wire"
+        );
+    }
+
+    /// Turn a captured DNS query frame into its response
+    /// frame (A = 93.184.216.34), from `server`.
+    fn dns_reply_frame(req: &[u8], server: u32, server_mac: [u8; 6]) -> Vec<u8> {
+        let udp = &req[ETH_HDR_LEN + IP_HDR_LEN..];
+        let query = &udp[UDP_HDR_LEN..];
+        let id = u16::from_be_bytes([query[0], query[1]]);
+        let resp = dns_response(id, 0x8180, 1, &dns_answer(1, &[93, 184, 216, 34]));
+        let pkt = udp_packet(
+            server,
+            OFFERED_IP,
+            DNS_SERVER_PORT,
+            DNS_CLIENT_PORT,
+            4,
+            &resp,
+        );
+        eth_frame(OUR_MAC, server_mac, ETH_IPV4, &pkt)
+    }
+
+    #[test]
+    fn dns_round_trip_through_arp() {
+        // The lease's DNS server is 10.0.2.3, which never
+        // appeared in the DHCP exchange: its MAC is unknown,
+        // so the query starts with an ARP request.
+        let dns_ip = ip4(10, 0, 2, 3);
+        let dns_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x59];
+        let mut h = Harness::new();
+        h.bind_with_dns(dns_ip);
+        assert_eq!(h.stack.dns_start("example.com", 5000, 30, &mut h.out), 0);
+        let frames = h.take_out();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(u16::from_be_bytes([frames[0][12], frames[0][13]]), ETH_ARP);
+        assert_eq!(h.stack.dns_poll(30), -EAGAIN);
+        assert_eq!(
+            h.stack.dns_start("example.org", 5000, 30, &mut h.out),
+            -EBUSY,
+            "one query at a time"
+        );
+        // The ARP reply resolves it: the query goes out to
+        // port 53 at the server's MAC.
+        h.rx(&arp_reply_frame(dns_mac, dns_ip), 40);
+        let frames = h.take_out();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(&frames[0][0..6], &dns_mac);
+        let udp = &frames[0][ETH_HDR_LEN + IP_HDR_LEN..];
+        assert_eq!(
+            u16::from_be_bytes([udp[2], udp[3]]),
+            DNS_SERVER_PORT
+        );
+        // A reply from the wrong host is ignored...
+        let wrong = dns_reply_frame(&frames[0], SERVER_IP, SERVER_MAC);
+        h.rx(&wrong, 45);
+        assert_eq!(h.stack.dns_poll(45), -EAGAIN);
+        // ...the server's reply resolves it.
+        let reply = dns_reply_frame(&frames[0], dns_ip, dns_mac);
+        h.rx(&reply, 50);
+        assert_eq!(h.stack.dns_poll(50), ip4(93, 184, 216, 34) as i64);
+        assert_eq!(h.stack.dns_poll(50), -EINVAL, "result consumed");
+    }
+
+    #[test]
+    fn dns_off_link_server_goes_via_the_gateway() {
+        // Lease DNS 8.8.8.8 is off-link: the frame's MAC is
+        // the gateway's (learned from DHCP), the IP
+        // destination stays 8.8.8.8, and no ARP is needed.
+        let mut h = Harness::new();
+        h.bind_with_dns(ip4(8, 8, 8, 8));
+        assert_eq!(h.stack.dns_start("example.com", 5000, 30, &mut h.out), 0);
+        let frames = h.take_out();
+        assert_eq!(frames.len(), 1, "query out at once, no ARP");
+        assert_eq!(&frames[0][0..6], &SERVER_MAC, "gateway MAC");
+        let ip = &frames[0][ETH_HDR_LEN..];
+        assert_eq!(
+            u32::from_le_bytes([ip[16], ip[17], ip[18], ip[19]]),
+            ip4(8, 8, 8, 8),
+            "IP destination is the DNS server"
+        );
+    }
+
+    #[test]
+    fn dns_retransmits_then_times_out() {
+        let mut h = Harness::new();
+        h.bind(); // DNS = gateway, MAC already learned
+        assert_eq!(h.stack.dns_start("example.com", 5000, 30, &mut h.out), 0);
+        assert_eq!(h.take_out().len(), 1, "first query");
+        h.poll(30 + DNS_RETRY_TICKS - 1);
+        assert!(h.take_out().is_empty(), "no retransmit before 2 s");
+        h.poll(30 + DNS_RETRY_TICKS);
+        assert_eq!(h.take_out().len(), 1, "retransmit at 2 s");
+        h.poll(30 + 500);
+        assert_eq!(h.stack.dns_poll(30 + 500), -ETIMEDOUT);
     }
 }

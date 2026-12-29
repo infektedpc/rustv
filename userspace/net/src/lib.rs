@@ -5,8 +5,12 @@
 //! (`ready net`), and answers text commands on its mailbox:
 //!
 //! ```text
-//! ping <dotted-ip>   — ICMP echo to the address, prints the
-//!                        round-trip time (or why it failed)
+//! ping <ip|name>     — ICMP echo to the address (a name is
+//!                        resolved first, via the DNS query
+//!                        below), prints the round-trip time
+//!                        (or why it failed)
+//! resolve <name>     — DNS A-record query to the lease's
+//!                        DNS server, prints the address
 //! status             — the MAC, the DHCP lease (or "no lease
 //!                        yet"), the gateway, the DNS server
 //! ```
@@ -15,9 +19,10 @@
 //! `userspace/init`), so from the shell it is
 //! `msg 3 net ping 10.0.2.2` — sh's `msg` builtin sends raw
 //! text to a pid's mailbox, and PID 1 forwards the `net`
-//! prefix on. The service speaks only through the three net
-//! syscalls (`net_status` / `net_ping` / `net_ping_poll`);
-//! it never touches a device directly.
+//! prefix on. The service speaks only through the net
+//! syscalls (`net_status` / `net_ping` / `net_ping_poll` /
+//! `net_dns` / `net_dns_poll`); it never touches a device
+//! directly.
 //!
 //! No net device (the sandbox emulator has none — its virtio
 //! bus carries block, GPU and input only) is a normal state,
@@ -97,6 +102,34 @@ pub fn status_line(st: &NetStatus) -> String {
     format!("{line} — lease {ip}/{mask} gw {gw} dns {dns}")
 }
 
+/// What a `ping` argument is: a dotted quad to echo
+/// directly, a name to resolve first, or neither — a
+/// dotted-numeric string that is not a valid quad
+/// (`256.1.1.1`) is a bad address, not a name to send to
+/// DNS (the kernel would reject it as a name anyway; this
+/// keeps the error the one the user meant).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PingTarget<'a> {
+    Ip(u32),
+    Name(&'a str),
+    Bad,
+}
+
+pub fn classify_ping_target(arg: &str) -> PingTarget<'_> {
+    if let Some(ip) = parse_ip(arg) {
+        return PingTarget::Ip(ip);
+    }
+    if !arg.is_empty()
+        && arg.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+    {
+        return PingTarget::Bad;
+    }
+    if arg.is_empty() || arg.bytes().any(|c| c.is_ascii_whitespace()) {
+        return PingTarget::Bad;
+    }
+    PingTarget::Name(arg)
+}
+
 /// The failure line for a ping that did not come back (the
 /// kernel's errno, in words). `err` is the syscall's negative
 /// errno, as returned — the match negates it before comparing
@@ -115,6 +148,24 @@ pub fn ping_error_line(ip: u32, err: i64) -> String {
         _ => "error",
     };
     format!("net: ping {ip}: {why} (errno {err})")
+}
+
+/// The failure line for a DNS query that did not resolve
+/// (the kernel's negative errno, in words — same sign
+/// convention as [`ping_error_line`]).
+pub fn dns_error_line(name: &str, err: i64) -> String {
+    let why = match -err {
+        rustv_proto::ENODEV => "no net device",
+        rustv_proto::EADDRNOTAVAIL => "no lease or no DNS server yet",
+        rustv_proto::ENETUNREACH => "network unreachable",
+        rustv_proto::EHOSTUNREACH => "DNS server unreachable",
+        rustv_proto::ETIMEDOUT => "request timed out",
+        rustv_proto::ENOENT => "no such host",
+        rustv_proto::EINVAL => "bad name",
+        rustv_proto::EBUSY => "a query is already running",
+        _ => "error",
+    };
+    format!("net: resolve {name}: {why} (errno {err})")
 }
 
 /// The net service's runtime state. It holds no state beyond
@@ -160,21 +211,40 @@ impl Net {
         let text = text.trim();
         if let Some(rest) = text.strip_prefix("ping ") {
             self.on_ping(rest.trim());
+        } else if let Some(rest) = text.strip_prefix("resolve ") {
+            self.on_resolve(rest.trim());
         } else if text == "status" {
             self.on_status();
         } else if !text.is_empty() {
-            rt::print("net: usage: ping <ip> | status\n");
+            rt::print("net: usage: ping <ip|name> | resolve <name> | status\n");
         }
     }
 
-    /// `ping <ip>`: start the echo, then poll until it
-    /// finishes (yielding between polls — the reply is
-    /// driven by hart 0's tick, not by us). Prints the
+    /// `ping <ip|name>`: a name is resolved first (the DNS
+    /// query, same as `resolve`), then the echo runs to the
+    /// address it returned — off-link included, the kernel
+    /// routes it via the lease gateway. Prints the
     /// round-trip or the reason it failed.
     fn on_ping(&mut self, arg: &str) {
-        let Some(ip) = parse_ip(arg) else {
-            rt::print(&format!("net: bad address '{arg}'\n"));
-            return;
+        let ip = match classify_ping_target(arg) {
+            PingTarget::Ip(ip) => ip,
+            PingTarget::Bad => {
+                rt::print(&format!("net: bad address '{arg}'\n"));
+                return;
+            }
+            PingTarget::Name(name) => match self.resolve(name) {
+                Ok(ip) => {
+                    let mut buf = [0u8; 16];
+                    let n = NetStatus::fmt_ip_into(ip, &mut buf);
+                    let shown = core::str::from_utf8(&buf[..n]).unwrap_or("?");
+                    rt::print(&format!("net: ping {name} ({shown})\n"));
+                    ip
+                }
+                Err(r) => {
+                    rt::print(&format!("{}\n", dns_error_line(name, r)));
+                    return;
+                }
+            },
         };
         match rt::net_ping(ip, 5000) {
             r if r < 0 => {
@@ -199,6 +269,44 @@ impl Net {
                     rt::print(&format!("{}\n", ping_error_line(ip, r)));
                     return;
                 }
+            }
+        }
+    }
+
+    /// `resolve <name>`: start the DNS query, then poll
+    /// until it finishes (yielding between polls, like
+    /// `on_ping`). Prints the address or the reason it
+    /// failed. The name is validated kernel-side; a bad one
+    /// comes back `-EINVAL`, never a panic here.
+    fn on_resolve(&mut self, name: &str) {
+        match self.resolve(name) {
+            Ok(ip) => {
+                let mut buf = [0u8; 16];
+                let n = NetStatus::fmt_ip_into(ip, &mut buf);
+                let shown = core::str::from_utf8(&buf[..n]).unwrap_or("?");
+                rt::print(&format!("net: {name} is {shown}\n"));
+            }
+            Err(r) => {
+                rt::print(&format!("{}\n", dns_error_line(name, r)));
+            }
+        }
+    }
+
+    /// Run one DNS query to completion: the address
+    /// (userspace order, as the syscall returns it) or the
+    /// negative errno. Shared by `resolve` and ping-by-name.
+    fn resolve(&mut self, name: &str) -> Result<u32, i64> {
+        match rt::net_dns(name, 5000) {
+            r if r < 0 => return Err(r),
+            _ => {}
+        }
+        loop {
+            match rt::net_dns_poll() {
+                r if r >= 0 => return Ok(r as u32),
+                r if r == -rustv_proto::EAGAIN => {
+                    rt::yield_now();
+                }
+                r => return Err(r),
             }
         }
     }
@@ -320,5 +428,37 @@ mod tests {
         let line = ping_error_line(0x0a000202, -rustv_proto::ENODEV);
         assert!(line.starts_with("net: ping 10.0.2.2: "), "{line}");
         assert!(line.contains("(errno -19)"), "{line}");
+    }
+
+    #[test]
+    fn ping_target_classifies_ip_name_and_bad() {
+        assert_eq!(classify_ping_target("10.0.2.2"), PingTarget::Ip(0x0a000202));
+        assert_eq!(
+            classify_ping_target("example.com"),
+            PingTarget::Name("example.com")
+        );
+        assert_eq!(
+            classify_ping_target("example.com."),
+            PingTarget::Name("example.com.")
+        );
+        // Dotted-numeric but not a quad: bad address, never
+        // sent to DNS as a name.
+        assert_eq!(classify_ping_target("256.1.1.1"), PingTarget::Bad);
+        assert_eq!(classify_ping_target("10.0.2"), PingTarget::Bad);
+        assert_eq!(classify_ping_target(""), PingTarget::Bad);
+        assert_eq!(classify_ping_target("bad name"), PingTarget::Bad);
+    }
+
+    #[test]
+    fn dns_error_lines_name_the_failure() {
+        assert!(dns_error_line("example.com", -rustv_proto::ENOENT)
+            .contains("no such host"));
+        assert!(dns_error_line("example.com", -rustv_proto::ENODEV)
+            .contains("no net device"));
+        assert!(dns_error_line("bad name!", -rustv_proto::EINVAL)
+            .contains("bad name"));
+        let line = dns_error_line("example.com", -rustv_proto::ETIMEDOUT);
+        assert!(line.starts_with("net: resolve example.com: "), "{line}");
+        assert!(line.contains("(errno -110)"), "{line}");
     }
 }

@@ -107,7 +107,7 @@ fn on_external() {
     if irq == rustv_hal::plic::UART_IRQ {
         // Drain any bytes the UART received so a level-triggered
         // RBR interrupt cannot retake immediately.
-        rustv_hal::uart::UART0.drain_rx(|b| crate::input::push_byte(b));
+        rustv_hal::uart::UART0.drain_rx(crate::input::push_byte);
     } else if (1..=8).contains(&irq) {
         crate::devices::on_virtio_irq(irq);
     }

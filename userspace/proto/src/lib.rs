@@ -74,6 +74,16 @@ pub const SYS_NET_STATUS: u64 = 1021;
 pub const SYS_NET_PING: u64 = 1022;
 /// M8 (net): poll the ping in flight.
 pub const SYS_NET_PING_POLL: u64 = 1023;
+/// Net (2026-12-27): start a DNS A-record query
+/// (name_ptr, name_len, timeout_ms).
+pub const SYS_NET_DNS: u64 = 1024;
+/// Net (2026-12-27): poll the DNS query in flight; a
+/// resolved address returns in the same big-endian byte
+/// order `NetStatus` fields use.
+pub const SYS_NET_DNS_POLL: u64 = 1025;
+/// Longest DNS name `SYS_NET_DNS` accepts (mirrors the
+/// kernel's `DNS_NAME_MAX`; a trailing dot may add one).
+pub const DNS_NAME_MAX: usize = 253;
 
 /// Errnos the userspace programs check for (Linux numbers,
 /// as the kernel returns them negated).
@@ -696,6 +706,9 @@ mod tests {
         assert_eq!(SYS_NET_STATUS, 1021);
         assert_eq!(SYS_NET_PING, 1022);
         assert_eq!(SYS_NET_PING_POLL, 1023);
+        assert_eq!(SYS_NET_DNS, 1024);
+        assert_eq!(SYS_NET_DNS_POLL, 1025);
+        assert_eq!(DNS_NAME_MAX, 253);
     }
 
     #[test]

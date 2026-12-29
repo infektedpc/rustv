@@ -2,8 +2,8 @@
 //! TX/RX API (M8).
 //!
 //! The device is QEMU's `virtio-net-device` on the `virt`
-//! machine, found by probing the virtio-mmio slots for device ID
-//! 1. Bring-up is probe, the status dance, feature negotiation,
+//! machine, found by probing the virtio-mmio slots (device
+//! ID 1). Bring-up is probe, the status dance, feature negotiation,
 //! both queues, RX buffers posted, `DRIVER_OK`, and the MAC on
 //! the boot line. Above the driver sits the M8 stack:
 //! `stack.rs` (Ethernet/ARP/DHCP/ICMP codecs and state
