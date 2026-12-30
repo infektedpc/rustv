@@ -582,6 +582,31 @@ pub fn sleep_until(deadline_ms: u64) -> i64 {
     sys1(proto::SYS_SLEEP_UNTIL, deadline_ms)
 }
 
+/// One timer tick in ms: the kernel's wake precision for
+/// `sleep_until`/`input_wait` deadlines. Poll loops sleep
+/// one tick between tries — the shortest block that is
+/// still a block, not a yield-spin.
+pub const TICK_MS: u64 = 10;
+
+/// The uptime-ms deadline `ms` after `now_ms`. Saturating:
+/// a deadline at `u64::MAX` simply never expires on its own
+/// (a message or termination still wakes the sleeper).
+pub fn sleep_deadline(now_ms: u64, ms: u64) -> u64 {
+    now_ms.saturating_add(ms)
+}
+
+/// Block for about `ms` (one tick of precision), waking
+/// early if a message lands — callers loop and re-check,
+/// the `sleep_until` shape. On a kernel without
+/// `sleep_until` (or the host stub) the errno degrades to
+/// the old yield, never a spin, so poll/retry loops can
+/// call this unconditionally.
+pub fn sleep_ms(ms: u64) {
+    if sleep_until(sleep_deadline(uptime(), ms)) < 0 {
+        yield_now();
+    }
+}
+
 /// `getpid()` — this task's pid.
 pub fn getpid() -> u32 {
     sys0(proto::SYS_GETPID) as u32
@@ -924,6 +949,17 @@ mod tests {
         assert_eq!(sys0(proto::SYS_UPTIME), -38);
         assert_eq!(sleep_until(60_000), -proto::ENOSYS);
         assert_eq!(input_wait(60_000, true), -proto::ENOSYS);
+    }
+
+    #[test]
+    fn sleep_deadline_adds_and_saturates() {
+        assert_eq!(sleep_deadline(0, TICK_MS), 10);
+        assert_eq!(sleep_deadline(5_000, TICK_MS), 5_010);
+        assert_eq!(sleep_deadline(u64::MAX, TICK_MS), u64::MAX);
+        assert_eq!(sleep_deadline(u64::MAX - 5, TICK_MS), u64::MAX);
+        // Host: sleep_ms degrades to a yield (also -ENOSYS,
+        // ignored) instead of trapping or spinning.
+        sleep_ms(TICK_MS);
     }
 
     #[test]

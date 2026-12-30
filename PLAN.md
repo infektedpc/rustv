@@ -1106,3 +1106,60 @@ QEMU `-smp 4`, DHCP lease, `net status`/`ping`/
 `resolve`/`ping example.com`, display frames, M5 diag
 boot — plus now: mouse/keyboard wake latency in the GTK
 window, and idle CPU with compositor/terminal/sh blocked.
+
+## Addendum (2026-12-29) — sleep_ms, last yield loops, local round
+
+One local round, no push (Joel's word + lock still owed),
+baseline gate first (8/8, 295/295). Held items untouched:
+sh `fault` isolation still needs Joel's go; sh's
+fourteen-builtin contract left alone. No Linux kernel
+anything.
+
+`input_wait` left three non-fallback yield loops in
+userspace, plus two open-coded sleep-then-yield sites.
+Now one rt helper owns the shape:
+
+1. **`rt::sleep_ms(ms)` + `rt::TICK_MS` (10) +
+   `rt::sleep_deadline`** (saturating, host-pinned):
+   block about `ms`, wake early on mail, degrade to yield
+   on errno (old kernel / host stub) — never a spin.
+2. **Startup lookup retries sleep one tick** instead of
+   yielding: net's init lookup (`INIT_LOOKUP_TRIES` 1000,
+   ~10 s worst case, mail queues meanwhile; normally the
+   first lookup lands) and hello's sh lookup (100 tries,
+   ~1 s worst case). Net's `poll_deadline` retired into
+   rt; net keeps `POLL_WAIT_MS` pinned to `rt::TICK_MS`.
+3. **Init shutdown parks in `sleep_until(u64::MAX)`**
+   instead of yield-spinning a quantum per round; a
+   message delivery wakes it once and it re-parks (queued
+   mail does not re-wake — `sleep_until` wakes on
+   delivery, not a non-empty mailbox). Errno degrades to
+   the old yield.
+4. **sh `ping`** poll wait routes through `sleep_ms`
+   (was open-coded `sleep_until(now+10)` + yield).
+
+Every remaining `yield_now` call in userspace is now an
+errno fallback (compositor/terminal/sh `input_wait`,
+init shutdown, rt internals) — no yield-poll loop remains
+outside a degraded old-kernel path.
+
+Gate after: 8/8, 296/296 plain + diag (rt 7; +1 test:
+deadline add/saturate + host degrade; net's cadence test
+re-pinned to `TICK_MS`), clippy clean host + target,
+fmt scoped as the gate has it (touched userspace files
+carry pre-existing rustfmt-1.100.1 drift, not reformatted).
+Ordered build `builds/rustv-2026-12-29-sleep-ms`
+(22,201,464 B, SHA256 `bc379bb8…9d9f8`, all 8 userspace
+ELFs embedded, `sleep_ms`/`sleep_deadline` symbols
+verified in net/hello/sh ELFs; init parks via
+`sleep_until` directly). Sandbox boot (rv64-emu release
+`--kernel`, disk copy): six services up, seat/net/
+compositor/terminal ready, typed `help`/`echo` answered,
+zero FAULTs, idled to host timeout. `hello: sh not
+found` at boot is pre-existing spawn-order behaviour —
+the input-wait build does the identical thing under the
+identical boot; not a regression from the tick sleeps.
+Still owed on-box, same one boot as above (QEMU `-smp 4`,
+DHCP, net status/ping/resolve, display frames, M5 diag,
+GTK wake latency, idle CPU) — plus now: shutdown park
+idle CPU if Joel ever exercises `initctl` shutdown.

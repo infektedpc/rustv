@@ -30,10 +30,10 @@ use alloc::format;
 use alloc::string::String;
 use rustv_rt as rt;
 
-/// How many scheduler yields to wait for the shell to appear
-/// before giving up. Init spawns sh before hello in the
-/// manifest, so this is normally zero waits; the bound only
-/// covers spawn-order changes.
+/// How many one-tick sleeps to wait for the shell to appear
+/// before giving up (~1 s worst case). Init spawns sh before
+/// hello in the manifest, so this is normally zero waits;
+/// the bound only covers spawn-order changes.
 pub const SH_LOOKUP_TRIES: usize = 100;
 
 /// The boot-log greeting line.
@@ -57,7 +57,7 @@ pub fn main() -> i32 {
     let mut sh = rt::lookup_name("sh");
     let mut tries = 0;
     while sh < 0 && tries < SH_LOOKUP_TRIES {
-        rt::yield_now();
+        rt::sleep_ms(rt::TICK_MS);
         sh = rt::lookup_name("sh");
         tries += 1;
     }

@@ -675,9 +675,7 @@ fn builtin_ping(sink: Sink, args: &[&str]) {
                 }
                 // Sleep one tick between polls (the net
                 // service's shape); errno degrades to yield.
-                if rt::sleep_until(rt::uptime().saturating_add(10)) < 0 {
-                    rt::yield_now();
-                }
+                rt::sleep_ms(rt::TICK_MS);
             }
             r => {
                 if r == -proto::ENODEV {

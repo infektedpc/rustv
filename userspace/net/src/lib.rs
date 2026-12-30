@@ -182,20 +182,18 @@ pub fn dns_error_line(name: &str, err: i64) -> String {
 /// bounds how late the result prints, never the value.
 pub const POLL_WAIT_MS: u64 = 10;
 
-/// The uptime-ms deadline for the next ping/DNS poll.
-/// Saturating: a deadline at `u64::MAX` simply never expires
-/// on its own (message/terminate still wake the sleeper).
-pub fn poll_deadline(now_ms: u64) -> u64 {
-    now_ms.saturating_add(POLL_WAIT_MS)
-}
+/// How many one-tick sleeps to wait for init to register
+/// its name at startup before proceeding without the
+/// `ready net` message (~10 s worst case; normally the
+/// first lookup lands, since init registers before spawning
+/// services). Mail arriving meanwhile queues in the mailbox
+/// and is handled once the service loop starts.
+pub const INIT_LOOKUP_TRIES: usize = 1000;
 
-/// Sleep until the next poll. On a kernel without
-/// `sleep_until` this answers `-ENOSYS` at once; degrade to
-/// the old yield rather than spin.
+/// Sleep until the next poll (`rt::sleep_ms` degrades to a
+/// yield on a kernel without `sleep_until`, never a spin).
 fn wait_poll() {
-    if rt::sleep_until(poll_deadline(rt::uptime())) < 0 {
-        rt::yield_now();
-    }
+    rt::sleep_ms(POLL_WAIT_MS);
 }
 
 /// The net service's runtime state. It holds no state beyond
@@ -208,19 +206,20 @@ impl Net {
     /// Register the name, find init, announce readiness.
     /// Init registers its name before spawning services, so
     /// the lookup should land at once; it retries anyway
-    /// (yielding between tries) rather than giving up and
-    /// dying — a service that exits at boot is restarted
-    /// forever, and a loud retry loop beats a silent death.
+    /// (sleeping one tick between tries, not yield-spinning)
+    /// rather than giving up and dying — a service that
+    /// exits at boot is restarted forever, and a loud retry
+    /// loop beats a silent death.
     pub fn new() -> Net {
         let _ = rt::register_name("net");
         let mut init_pid = 0;
-        for _ in 0..1000 {
+        for _ in 0..INIT_LOOKUP_TRIES {
             let r = rt::lookup_name("init");
             if r > 0 {
                 init_pid = r as u32;
                 break;
             }
-            rt::yield_now();
+            rt::sleep_ms(rt::TICK_MS);
         }
         if init_pid > 0 {
             let _ = rt::msg_send(init_pid, b"ready net");
@@ -478,12 +477,13 @@ mod tests {
     }
 
     #[test]
-    fn poll_deadline_is_one_tick_out_and_saturates() {
+    fn poll_wait_is_one_kernel_tick() {
+        // The saturation arithmetic moved to rt::sleep_deadline
+        // (pinned there); what net owns is the cadence: one
+        // tick between ping/DNS polls and init-lookup retries.
         assert_eq!(POLL_WAIT_MS, 10);
-        assert_eq!(poll_deadline(0), 10);
-        assert_eq!(poll_deadline(5_000), 5_010);
-        assert_eq!(poll_deadline(u64::MAX), u64::MAX);
-        assert_eq!(poll_deadline(u64::MAX - 5), u64::MAX);
+        assert_eq!(POLL_WAIT_MS, rt::TICK_MS);
+        assert_eq!(INIT_LOOKUP_TRIES, 1000);
     }
 
     #[test]

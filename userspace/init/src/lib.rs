@@ -493,10 +493,19 @@ impl Init {
                 rt::print("init: shutdown requested; halting\n");
                 self.reply(sender, InitReply::Ok);
                 // Park forever: there is no power-off syscall
-                // in M6, so a halt is a park (the kernel's
-                // idle loop). The display keeps its last frame.
+                // in M6, so a halt is a park. Sleep to the
+                // far future instead of yield-spinning a
+                // quantum per scheduler round; a message
+                // delivery wakes the sleep once and the loop
+                // re-parks (queued mail does not re-wake it —
+                // `sleep_until` wakes on delivery, not on a
+                // non-empty mailbox). Errno (old kernel)
+                // degrades to the old yield. The display
+                // keeps its last frame.
                 loop {
-                    rt::yield_now();
+                    if rt::sleep_until(u64::MAX) < 0 {
+                        rt::yield_now();
+                    }
                 }
             }
             InitMsg::SessionSwitch => {
