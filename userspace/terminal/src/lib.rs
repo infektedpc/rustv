@@ -48,8 +48,16 @@
 //!   nor spins re-submitting.
 //!
 //! No GPU handle, no takeover: submit + input only. No
-//! Linux anything (Joel 2026-12-08): only RustV's syscall
+//! Linux anything (decision of 2026-12-08): only RustV's syscall
 //! surface via `rustv-rt`.
+//!
+//! Function and UI map: `Keymap::feed` translates keyboard
+//! events to bytes, `Terminal::feed_bytes`/`feed_editor` route
+//! them to the embedded shell's line editor (intercepting
+//! PgUp/PgDn for scrollback), `TermScreen::write` interprets
+//! shell output into the cell grid, `render` draws the grid
+//! with the `fb` crate, and `main` submits the result as a
+//! surface for the compositor to place on screen.
 
 #![no_std]
 
@@ -159,6 +167,7 @@ impl Default for TermScreen {
 }
 
 impl TermScreen {
+    /// Blank grid, empty scrollback, cursor at top-left.
     pub fn new() -> Self {
         Self {
             cells: [b' '; COLS * ROWS],
@@ -422,10 +431,12 @@ impl KeyBytes {
         }
     }
 
+    /// The translated bytes for this key event.
     pub fn as_slice(&self) -> &[u8] {
         &self.buf[..self.len]
     }
 
+    /// True when the key event produced no bytes.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -505,6 +516,7 @@ pub struct Keymap {
 }
 
 impl Keymap {
+    /// No modifiers held, caps-lock off.
     pub fn new() -> Self {
         Self::default()
     }
@@ -626,6 +638,7 @@ impl Default for Terminal {
 }
 
 impl Terminal {
+    /// Fresh screen and editor, shell not yet started.
     pub fn new() -> Self {
         let mut term = Self {
             screen: TermScreen::new(),

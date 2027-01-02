@@ -4,7 +4,7 @@
 //! Fresh code; the register map is the virtio 1.x MMIO spec, and
 //! the old tree's `rustv-storage` drivers are the reference for
 //! the wire facts that are not in the spec (QEMU reports
-//! transport version 1 on every slot on Joel's box, so legacy
+//! transport version 1 on every slot on the reference machine, so legacy
 //! queue programming is the path that matters — modern is
 //! supported too, but only a version-2 device takes it).
 //!

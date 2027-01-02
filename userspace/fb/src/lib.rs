@@ -8,7 +8,16 @@
 //!
 //! Text is an 8×16 bold bitmap font (see `font.rs`) drawn
 //! at an integer scale — scale 2 (16×32 cells) is the
-//! default for anything Joel reads (large, high-contrast).
+//! default for anything presented to the user (large, high-contrast).
+//!
+//! Function and UI map: `Framebuffer::fill`/`fill_rect` paint
+//! backgrounds and panels, `draw_glyph`/`draw_text` render
+//! large high-contrast text, and `draw_surface` copies a
+//! client window into a larger frame. The terminal uses the
+//! text functions for its grid; the compositor uses
+//! `draw_surface` and `fill_rect` for windows and the task
+//! panel. No function here touches hardware — callers present
+//! the finished buffer through the kernel.
 
 #![no_std]
 
@@ -67,6 +76,7 @@ pub struct Framebuffer<'a> {
 }
 
 impl<'a> Framebuffer<'a> {
+    /// Wrap `pixels` as a `w` by `h` framebuffer.
     pub fn new(pixels: &'a mut [u8], w: u32, h: u32) -> Self {
         Self { pixels, w, h }
     }

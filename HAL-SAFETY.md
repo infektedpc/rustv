@@ -347,5 +347,5 @@ seat 1. The merged kernel also booted in the sandbox emulator
 M7): RAM/fit-check lines good, seat + net ready, ticks to 400,
 zero FAULTs. That is a sandbox boot,
 not on-box proof — display frames, the DHCP/ping exchange, and
-secondary-hart timers on real QEMU remain owed on Joel's box (see
+secondary-hart timers on real QEMU remain owed on the reference machine (see
 README.md "Known open items").

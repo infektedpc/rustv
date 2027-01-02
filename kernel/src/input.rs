@@ -12,6 +12,12 @@
 //! an empty queue returns `-EAGAIN`, and the shell polls and
 //! yields. A full queue drops the oldest byte — keystrokes are
 //! cheap, and a blocked interrupt handler is not an option.
+//!
+//! Function and UI map: `push_byte` is the interrupt-side
+//! producer (UART/virtio input); `pop_byte` and `pending` are
+//! the syscall-side consumers behind `read(0)` and
+//! `input_wait`, which is how the shell, terminal, and
+//! compositor block for keystrokes instead of polling.
 
 use rustv_hal::heap::SpinLock;
 
@@ -43,6 +49,7 @@ impl InputQueue {
         self.len
     }
 
+    /// True when no input bytes are waiting.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

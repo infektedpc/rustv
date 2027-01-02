@@ -34,8 +34,16 @@
 //! [`Sink`] seam — fd 1 here, the terminal's cell grid
 //! when the terminal embeds this shell in-process (the
 //! old terminal's `TerminalBackend` shape). No Linux
-//! anything (Joel 2026-12-08): the shell talks only to
+//! anything (decision of 2026-12-08): the shell talks only to
 //! RustV's own syscall surface via `rustv-rt`.
+//!
+//! Function and UI map: `LineEditor::feed` turns input bytes
+//! into an edited command line, `run_line` parses and
+//! dispatches it to the `builtin_*` handlers, and all output
+//! goes through the `out`/`out_bytes` sink seam — the serial
+//! console when the shell runs standalone, the terminal's cell
+//! grid when it runs embedded. `drain_mailbox` prints service
+//! replies (`ipc: ...`) between prompts.
 
 #![no_std]
 
@@ -152,10 +160,12 @@ impl LineEditor {
         &self.buf[..self.len]
     }
 
+    /// True when nothing has been typed on this line.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// Discard the current line and reset escape state.
     pub fn clear(&mut self) {
         self.len = 0;
     }

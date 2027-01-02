@@ -42,6 +42,15 @@
 //! handled at once; idle init burns no quanta. (Before
 //! `sleep_until` this was try_recv + yield per pass — one
 //! quantum per scheduler round while idle.)
+//!
+//! Function and UI map: `load_manifest` reads the service
+//! list, `spawn_due` starts services whose dependencies are
+//! ready (seat before compositor/terminal, so the UI comes up
+//! in order), `on_exit` restarts or stops services per policy,
+//! `on_initctl_text` answers operator commands from the shell,
+//! and `next_wake` tells the supervisor loop how long it may
+//! sleep. Init owns no pixels; it owns the lifetime of every
+//! program that does.
 
 #![no_std]
 
@@ -162,6 +171,7 @@ pub struct Init {
 }
 
 impl Init {
+    /// Supervisor over `manifest`, nothing spawned yet.
     pub fn new(manifest: Manifest) -> Self {
         Self {
             services: manifest.services.into_iter().map(ServiceEntry::new).collect(),
@@ -662,6 +672,10 @@ impl Init {
 
 /// Parse a kernel exit notification payload (`exit <pid>
 /// <code>`) into `(pid, code)`. `None` when it is not one.
+/// Strict arity, the same rule initctl/net `parse_command`
+/// got 2026-12-30/31: the kernel sends exactly three words
+/// (`exit {pid} {code}`), so a trailing word means this is
+/// not a kernel notification and must not restart anything.
 pub fn parse_exit(payload: &[u8]) -> Option<(u32, i32)> {
     let text = core::str::from_utf8(payload).ok()?;
     let mut parts = text.split_whitespace();
@@ -670,6 +684,9 @@ pub fn parse_exit(payload: &[u8]) -> Option<(u32, i32)> {
     }
     let pid: u32 = parts.next()?.parse().ok()?;
     let code: i32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some((pid, code))
 }
 
@@ -840,6 +857,13 @@ mod tests {
         assert_eq!(parse_exit(b"exit 5"), None);
         assert_eq!(parse_exit(b"hello"), None);
         assert_eq!(parse_exit(b"exit x 0"), None);
+        // Strict arity: a trailing word is not a kernel
+        // notification, however plausible the head looks.
+        assert_eq!(parse_exit(b"exit 5 0 extra"), None);
+        assert_eq!(parse_exit(b"exit 5 0 0"), None);
+        // Negative codes stay readable (signal-style exits
+        // and the -1 "never exited" sentinel shape).
+        assert_eq!(parse_exit(b"exit 5 -1"), Some((5, -1)));
     }
 
     #[test]

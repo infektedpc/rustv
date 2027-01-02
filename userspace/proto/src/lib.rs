@@ -123,6 +123,7 @@ pub const ENOSYS: i64 = 38;
 pub const EADDRNOTAVAIL: i64 = 99;
 pub const ENETUNREACH: i64 = 101;
 pub const ETIMEDOUT: i64 = 110;
+pub const ECONNREFUSED: i64 = 111;
 pub const EHOSTUNREACH: i64 = 113;
 
 /// The printable name of a (positive) errno, for shell error
@@ -155,6 +156,7 @@ pub fn errno_name(errno: i64) -> &'static str {
         EADDRNOTAVAIL => "EADDRNOTAVAIL",
         ENETUNREACH => "ENETUNREACH",
         ETIMEDOUT => "ETIMEDOUT",
+        ECONNREFUSED => "ECONNREFUSED",
         EHOSTUNREACH => "EHOSTUNREACH",
         _ => "EUNKNOWN",
     }
@@ -761,6 +763,7 @@ mod tests {
             (ENAMETOOLONG, "ENAMETOOLONG"),
             (ENOSYS, "ENOSYS"),
             (ETIMEDOUT, "ETIMEDOUT"),
+            (ECONNREFUSED, "ECONNREFUSED"),
             (EHOSTUNREACH, "EHOSTUNREACH"),
         ] {
             assert_eq!(errno_name(errno), name);

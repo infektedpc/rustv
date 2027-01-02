@@ -19,9 +19,11 @@
 #      2026-12-29 sleep_until (kernel +1, init +1), then
 #      2026-12-29 net blocks/sleeps (net +1), then
 #      2026-12-29 input_wait (kernel +1, compositor +1,
-#      terminal +1), then 2026-12-29 sleep_ms (rt +1);
-#      tree expects 296/296 (kernel 169, hal 58, init 7,
-#      initctl 2, net 7, proto 10, rt 7, seat 1, hello 2,
+#      terminal +1), then 2026-12-29 sleep_ms (rt +1), then
+#      2026-12-30 ICMP error fast-fail (kernel +2),
+#      2026-12-31 net strict arity (net +1);
+#      tree expects 299/299 (kernel 171, hal 58, init 7,
+#      initctl 2, net 8, proto 10, rt 7, seat 1, hello 2,
 #      sh 11, fb 4, compositor 6, terminal 12).
 #   3. cargo test --lib --features diag-m5 (host, diag on)
 #   4. cargo clippy --lib (host)
@@ -42,7 +44,7 @@
 #   the old-tree fallback in kernel/build.rs only matters
 #   on a box whose fresh userspace was not built first —
 #   use scripts/build-ordered.sh for a bootable kernel. The diag kernel is for
-#   Joel's on-box QEMU boot (see DIAG-M5.md), not for a
+#   the on-machine QEMU boot (see DIAG-M5.md), not for a
 #   sandbox boot (the emulator never starts secondaries).
 # - No push to GitHub. Local work only.
 #
@@ -74,7 +76,7 @@ step() {
 
 # fmt: scoped to the files this work owns. Repo-wide `cargo fmt
 # --check` fails on this sandbox's rustfmt 1.100.1 across dozens
-# of pre-existing M6 files (Joel's tree was formatted with an
+# of pre-existing M6 files (the tree was formatted with an
 # older rustfmt); a whole-repo reformat is out of scope here.
 step "fmt --check (diag.rs, timer.rs)" rustfmt --edition 2021 --check kernel/src/diag.rs kernel/src/timer.rs
 # HAL split: every HAL file must stay fmt-clean too (the

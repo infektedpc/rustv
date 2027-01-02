@@ -1,7 +1,7 @@
 #!/bin/sh
 # Boot the fresh RustV kernel.
 #
-# On Joel's box (QEMU installed): boots under QEMU exactly as the
+# On the reference machine (QEMU installed): boots under QEMU exactly as the
 # old tree does — 4 harts, 512 MiB, serial to stdio, OpenSBI
 # as the BIOS, kernel at 0x80200000 — with the disk attached
 # (M4): virtio-blk + gpu + net + keyboard + mouse, in that
@@ -27,7 +27,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 scripts/build-ordered.sh
 ELF="target/riscv64gc-unknown-none-elf/debug/rustv-fresh-kernel"
 # Disk image (8,422,912 B, sha256 ea831e67...c08) is not in git.
-# Look beside this script first, then one level up — on Joel's box
+# Look beside this script first, then one level up — on the reference machine
 # it lives at Workspace/disk-riscv.img, beside the rustv/ checkout
 # (hit 2026-12-22: QEMU died "No such file or directory").
 # RUSTV_DISK overrides both.

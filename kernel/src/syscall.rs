@@ -136,6 +136,9 @@ pub const EADDRNOTAVAIL: i64 = 99;
 pub const ENETUNREACH: i64 = 101;
 /// M8 (net): connection timed out (ping reply).
 pub const ETIMEDOUT: i64 = 110;
+/// Net: connection refused (ICMP port unreachable quoting
+/// our DNS query, 2026-12-30).
+pub const ECONNREFUSED: i64 = 111;
 /// M8 (net): no route to host (ARP resolution failed).
 pub const EHOSTUNREACH: i64 = 113;
 

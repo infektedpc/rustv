@@ -8,7 +8,7 @@
 //!    seat and initctl live here, and the ordered build script
 //!    builds them before the kernel)
 //! 2. `$RUSTV_USERSPACE_DIR/rustv-<name>/target/riscv64gc-unknown-none-elf/debug/<name>`
-//!    (Joel's box: the old-tree checkout)
+//!    (the reference machine: the old-tree checkout)
 //! 3. `~/workspace/rustv/rustv-<name>/target/riscv64gc-unknown-none-elf/debug/<name>`
 //!    (this sandbox's old tree — a fallback only; every
 //!    program is fresh-tree now: hello 2026-12-20,
@@ -87,7 +87,7 @@ fn main() {
         //    programs are always the current ones): the
         //    workspace target dir, then a standalone
         //    (non-workspace) build's own target dir.
-        // 2/3. The old tree (Joel's box via RUSTV_USERSPACE_DIR,
+        // 2/3. The old tree (the reference machine via RUSTV_USERSPACE_DIR,
         //    then this sandbox) — fallback only; all programs
         //    are fresh-tree (terminal last, 2026-12-22), so a
         //    hit here means the fresh userspace was not built

@@ -35,6 +35,14 @@
 //!
 //! The seat blocks on its mailbox when idle (it has no
 //! timers); init's poll loop is the one that spins.
+//!
+//! Function and UI map: `grant_plan` lists which service gets
+//! which device handle (GPU to the compositor, input to the
+//! terminal/shell), `handle_message` answers grant requests
+//! and session-switch requests, and `run`/`main` hold the
+//! authority for the life of the session. The seat is the
+//! link between init's service list and the UI programs'
+//! ability to reach the display and keyboard at all.
 
 #![no_std]
 

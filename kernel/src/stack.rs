@@ -8,7 +8,7 @@
 //! frames to transmit). Everything is host-testable: the
 //! DHCP/ARP/ICMP exchange is proven against a fake peer in the
 //! tests below, and the same code runs against QEMU's user
-//! networking on Joel's box.
+//! networking on the reference machine.
 //!
 //! What it does, and what it deliberately does not:
 //! - Ethernet encode/decode, ARP request/reply with an 8-entry
@@ -45,8 +45,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::syscall::{
-    EADDRNOTAVAIL, EAGAIN, EBUSY, EHOSTUNREACH, EINVAL, EIO, ENOENT, ENETUNREACH,
-    ETIMEDOUT,
+    EADDRNOTAVAIL, EAGAIN, EBUSY, ECONNREFUSED, EHOSTUNREACH, EINVAL, EIO, ENOENT,
+    ENETUNREACH, ETIMEDOUT,
 };
 
 /// Ethernet ethertypes.
@@ -88,9 +88,14 @@ pub const DNS_NAME_MAX: usize = 253;
 /// DNS retransmit interval, in ticks (2 s).
 pub const DNS_RETRY_TICKS: u64 = 200;
 
-/// ICMP types: 8 = echo request, 0 = echo reply.
+/// ICMP types: 8 = echo request, 0 = echo reply,
+/// 3 = destination unreachable, 11 = time exceeded
+/// (the error types fast-fail an in-flight ping/DNS query
+/// instead of leaving it to its full timeout, 2026-12-30).
 pub const ICMP_ECHO_REQUEST: u8 = 8;
 pub const ICMP_ECHO_REPLY: u8 = 0;
+pub const ICMP_DEST_UNREACH: u8 = 3;
+pub const ICMP_TIME_EXCEEDED: u8 = 11;
 /// The ICMP identifier every echo request carries ("RV").
 pub const PING_ID: u16 = 0x5256;
 
@@ -286,6 +291,24 @@ pub fn icmp_echo(typ: u8, id: u16, seq: u16, data: &[u8]) -> Vec<u8> {
     let csum = checksum(&m);
     m[2..4].copy_from_slice(&csum.to_be_bytes());
     m
+}
+
+/// The errno an ICMP error reports, as a positive value:
+/// destination-unreachable code 0 (net) / 6 (dest network
+/// unknown) is `ENETUNREACH`, code 3 (port) is
+/// `ECONNREFUSED` — the DNS server that is not listening —
+/// and every other unreachable code (host, protocol,
+/// admin-prohibited, ...) plus time-exceeded is
+/// `EHOSTUNREACH`. `None` for a type that is not an error
+/// we act on.
+pub fn icmp_error_errno(typ: u8, code: u8) -> Option<i64> {
+    match (typ, code) {
+        (ICMP_DEST_UNREACH, 0 | 6) => Some(ENETUNREACH),
+        (ICMP_DEST_UNREACH, 3) => Some(ECONNREFUSED),
+        (ICMP_DEST_UNREACH, _) => Some(EHOSTUNREACH),
+        (ICMP_TIME_EXCEEDED, _) => Some(EHOSTUNREACH),
+        _ => None,
+    }
 }
 
 /// Build a DHCP message (BOOTP + magic cookie + options),
@@ -1124,10 +1147,22 @@ impl NetStack {
     }
 
     fn rx_icmp(&mut self, src: u32, dst: u32, payload: &[u8], now: u64, tx_out: &mut Vec<Vec<u8>>) {
-        if payload.len() < 8 || payload[1] != 0 {
+        if payload.len() < 8 {
             return;
         }
         if checksum(payload) != 0 {
+            return;
+        }
+        // Error types carry a code and quote the packet that
+        // provoked them; echo carries code 0 only. (The old
+        // blanket `payload[1] != 0` drop threw every error
+        // away, so a gateway's "destination unreachable"
+        // left ping/DNS hanging to their full timeouts.)
+        if icmp_error_errno(payload[0], payload[1]).is_some() {
+            self.rx_icmp_error(payload);
+            return;
+        }
+        if payload[1] != 0 {
             return;
         }
         let id = u16::from_be_bytes([payload[4], payload[5]]);
@@ -1171,6 +1206,77 @@ impl NetStack {
                     if src == target && seq == want {
                         let rtt = now.wrapping_sub(since) * 10;
                         self.ping = Ping::Done(rtt as i64);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// An ICMP error (destination unreachable / time
+    /// exceeded): fast-fail the in-flight ping or DNS query
+    /// it quotes, instead of leaving it to time out. The
+    /// quote (RFC 792: the original IP header + first 8
+    /// payload bytes) is the filter, the way the xid is for
+    /// DHCP: quoted source must be our lease address, and
+    /// the quoted destination/protocol/ports-or-id+seq must
+    /// be the exact packet we sent. The error's own sender
+    /// is not checked — a gateway reporting for an off-link
+    /// target is the normal case. Only `Waiting` state can
+    /// be failed: in `ArpWait` nothing was sent yet, so an
+    /// error quoting it cannot be about us.
+    fn rx_icmp_error(&mut self, payload: &[u8]) {
+        let Some(errno) = icmp_error_errno(payload[0], payload[1]) else {
+            return;
+        };
+        let Some(our_ip) = self.ip() else {
+            return;
+        };
+        let quoted = &payload[8..];
+        if quoted.len() < IP_HDR_LEN + 8 || quoted[0] >> 4 != 4 {
+            return;
+        }
+        let ihl = (quoted[0] & 0x0f) as usize * 4;
+        if ihl < IP_HDR_LEN || quoted.len() < ihl + 8 {
+            return;
+        }
+        let q_src = u32::from_le_bytes([quoted[12], quoted[13], quoted[14], quoted[15]]);
+        let q_dst = u32::from_le_bytes([quoted[16], quoted[17], quoted[18], quoted[19]]);
+        if q_src != our_ip {
+            return;
+        }
+        let q = &quoted[ihl..ihl + 8];
+        match quoted[9] {
+            IP_PROTO_ICMP => {
+                // Quoted echo request: type/code, id, seq.
+                if q[0] != ICMP_ECHO_REQUEST || q[1] != 0 {
+                    return;
+                }
+                let id = u16::from_be_bytes([q[4], q[5]]);
+                let seq = u16::from_be_bytes([q[6], q[7]]);
+                if id == PING_ID {
+                    if let Ping::Waiting {
+                        target,
+                        seq: want,
+                        ..
+                    } = self.ping
+                    {
+                        if q_dst == target && seq == want {
+                            self.ping = Ping::Done(-errno);
+                        }
+                    }
+                }
+            }
+            IP_PROTO_UDP => {
+                // Quoted UDP header: our DNS client port to
+                // the server's port 53.
+                let src_port = u16::from_be_bytes([q[0], q[1]]);
+                let dst_port = u16::from_be_bytes([q[2], q[3]]);
+                if src_port == DNS_CLIENT_PORT && dst_port == DNS_SERVER_PORT {
+                    if let Dns::Waiting { server, .. } = self.dns {
+                        if q_dst == server {
+                            self.dns = Dns::Done(-errno);
+                        }
                     }
                 }
             }
@@ -1681,6 +1787,25 @@ mod tests {
         eth_frame(dst_mac, src_mac, ETH_IPV4, &pkt)
     }
 
+    /// An ICMP error frame from `from_ip`/`from_mac` quoting
+    /// `req`'s IP header + first 8 payload bytes (RFC 792),
+    /// as a gateway or the target itself would send it.
+    fn icmp_error_frame(
+        req: &[u8],
+        from_ip: u32,
+        from_mac: [u8; 6],
+        typ: u8,
+        code: u8,
+    ) -> Vec<u8> {
+        let ip = &req[ETH_HDR_LEN..];
+        let mut msg = vec![typ, code, 0, 0, 0, 0, 0, 0];
+        msg.extend_from_slice(&ip[..IP_HDR_LEN + 8]);
+        let csum = checksum(&msg);
+        msg[2..4].copy_from_slice(&csum.to_be_bytes());
+        let pkt = ipv4_packet(from_ip, OFFERED_IP, IP_PROTO_ICMP, 9, &msg);
+        eth_frame(OUR_MAC, from_mac, ETH_IPV4, &pkt)
+    }
+
     #[test]
     fn checksum_properties_hold() {
         // A packet that carries its own checksum sums to 0.
@@ -1960,6 +2085,47 @@ mod tests {
         h.take_out(); // the echo
         h.poll(40 + 100); // 1000 ms timeout
         assert_eq!(h.stack.ping_poll(40 + 100), -ETIMEDOUT);
+    }
+
+    #[test]
+    fn ping_icmp_unreachable_fast_fails_instead_of_timing_out() {
+        // Off-link ping; the gateway answers destination-
+        // unreachable (host) quoting our echo. The ping
+        // completes with that errno at once, not -ETIMEDOUT
+        // after the full timeout. A quote of some other
+        // sequence is not ours and is ignored first.
+        let mut h = Harness::new();
+        h.bind();
+        let target = ip4(93, 184, 216, 34);
+        assert_eq!(h.stack.ping_start(target, 5000, 30, &mut h.out), 0);
+        let frames = h.take_out();
+        assert_eq!(frames.len(), 1, "echo via gateway");
+        let mut other = frames[0].clone();
+        other[ETH_HDR_LEN + IP_HDR_LEN + 7] ^= 0xff; // quoted seq
+        let wrong = icmp_error_frame(
+            &other,
+            SERVER_IP,
+            SERVER_MAC,
+            ICMP_DEST_UNREACH,
+            1,
+        );
+        h.rx(&wrong, 35);
+        assert_eq!(h.stack.ping_poll(35), -EAGAIN, "wrong quote ignored");
+        let err = icmp_error_frame(
+            &frames[0],
+            SERVER_IP,
+            SERVER_MAC,
+            ICMP_DEST_UNREACH,
+            1,
+        );
+        h.rx(&err, 40);
+        assert_eq!(h.stack.ping_poll(40), -EHOSTUNREACH);
+        // The errno table: net / port / the rest / non-error.
+        assert_eq!(icmp_error_errno(ICMP_DEST_UNREACH, 0), Some(ENETUNREACH));
+        assert_eq!(icmp_error_errno(ICMP_DEST_UNREACH, 3), Some(ECONNREFUSED));
+        assert_eq!(icmp_error_errno(ICMP_DEST_UNREACH, 13), Some(EHOSTUNREACH));
+        assert_eq!(icmp_error_errno(ICMP_TIME_EXCEEDED, 0), Some(EHOSTUNREACH));
+        assert_eq!(icmp_error_errno(ICMP_ECHO_REPLY, 0), None);
     }
 
     #[test]
@@ -2308,5 +2474,40 @@ mod tests {
         assert_eq!(h.take_out().len(), 1, "retransmit at 2 s");
         h.poll(30 + 500);
         assert_eq!(h.stack.dns_poll(30 + 500), -ETIMEDOUT);
+    }
+
+    #[test]
+    fn dns_icmp_port_unreachable_is_econnrefused() {
+        // The lease's DNS address answers ICMP port-
+        // unreachable quoting our query (nothing listening
+        // on 53): the query fails at once with
+        // -ECONNREFUSED instead of retransmitting to the
+        // timeout. A quote with the wrong client port is
+        // not ours and is ignored first.
+        let mut h = Harness::new();
+        h.bind(); // DNS = gateway, MAC already learned
+        assert_eq!(h.stack.dns_start("example.com", 5000, 30, &mut h.out), 0);
+        let frames = h.take_out();
+        assert_eq!(frames.len(), 1, "query out");
+        let mut other = frames[0].clone();
+        other[ETH_HDR_LEN + IP_HDR_LEN + 1] ^= 0xff; // quoted src port
+        let wrong = icmp_error_frame(
+            &other,
+            SERVER_IP,
+            SERVER_MAC,
+            ICMP_DEST_UNREACH,
+            3,
+        );
+        h.rx(&wrong, 35);
+        assert_eq!(h.stack.dns_poll(35), -EAGAIN, "wrong quote ignored");
+        let err = icmp_error_frame(
+            &frames[0],
+            SERVER_IP,
+            SERVER_MAC,
+            ICMP_DEST_UNREACH,
+            3,
+        );
+        h.rx(&err, 40);
+        assert_eq!(h.stack.dns_poll(40), -ECONNREFUSED);
     }
 }

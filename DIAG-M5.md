@@ -14,7 +14,7 @@ feature (230/230 both). A sandbox diag boot of the merged kernel
 summary lines and no secondary lines at all — expected, because
 the emulator's HSM never starts secondaries; it proves the diag
 path runs on the merged tree, nothing about secondary harts.
-M7/M8 have since been defined, finished and pushed by Joel
+M7/M8 have since been defined, finished and pushed
 (display surface pipeline; networking first slice), which
 supersedes the "M7 is still undefined" line in Next steps below.
 The on-box diag boot on real QEMU with `-smp 4` is still owed,
@@ -29,7 +29,7 @@ on top.
   never starts secondaries, so **no sandbox boot exercises a secondary hart
   at all** — the M5 per-hart timer/IPI code is untested on any platform
   except for its host unit tests.
-- Open item (README.md): under `-smp 4` on Joel's real QEMU the display goes
+- Open item (README.md): under `-smp 4` on a real QEMU installation the display goes
   black and sh/hello/compositor never run. M3 on-box (2026-12-08 ~15:26,
   `-smp 4`, 10,900 ticks, zero faults) *did* prove `smp: 4 harts up` —
   but in M3 secondaries only printed hello and parked in `wfi` with
@@ -94,7 +94,7 @@ Sstc CSR; if Sstc is not implemented, reading it faults with an
 illegal instruction and would kill the hart being diagnosed. The
 SBI-programmed deadline is the correct proxy.
 
-## Build & run (Joel's box, real QEMU)
+## Build & run (the reference machine, real QEMU)
 
 ```sh
 cargo build --manifest-path tools/manifest-gen/Cargo.toml
@@ -172,7 +172,7 @@ Do NOT use `run-qemu.sh` for the diag boot — it rebuilds via
 - `cargo build --target riscv64gc-unknown-none-elf` (plain, no feature):
   must stay clean — the diag code must not change a normal build.
 - `cargo build --target riscv64gc-unknown-none-elf --features diag-m5`:
-  diag kernel ELF, for Joel's on-box boot above.
+  diag kernel ELF, for the on-machine boot above.
 - Sandbox boot: cannot prove anything about secondaries (emulator HSM
   never starts them) — do not report a sandbox boot as M5 proof.
 - On-box diag boot: **still owed**. This file + `diag.rs` are the
@@ -187,4 +187,4 @@ Do NOT use `run-qemu.sh` for the diag boot — it rebuilds via
    then the diag boot again on real QEMU.
 4. Remove the diag instrumentation (or leave it feature-off) before
    calling the fix done — design rule 4.
-5. M7 is still undefined — do not invent it; that needs Erin/Joel.
+5. M7 is still undefined — do not invent it; that needs a maintainer decision.

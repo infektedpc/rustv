@@ -4,7 +4,7 @@
 //! (13 px, thresholded, shifted up 2 px) — DejaVu fonts
 //! are permissively licensed; regenerate, do not
 //! hand-edit. Bold + scale-2 rendering is deliberate:
-//! Joel's eyesight rule (large, high-contrast text).
+//! the accessibility rule (large, high-contrast text).
 
 pub static GLYPHS: [[u8; 16]; 95] = [
     [

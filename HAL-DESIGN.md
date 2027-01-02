@@ -1,6 +1,6 @@
 # RustV HAL split — design
 
-Framekernel/OSTD-style split, chosen by Erin with Joel present
+Framekernel/OSTD-style split, adopted as a project decision
 (2026-12-09). All `unsafe` in the kernel moves into ONE small new
 crate, `rustv-hal` (`hal/`, no_std, core-only, zero external
 dependencies), exposing only safe APIs. The kernel crate then

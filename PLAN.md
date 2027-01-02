@@ -33,7 +33,7 @@ not re-litigate them; design them out.
    diagnostics only if a fault actually appears, and remove
    them before any milestone is called done.
 5. **Hart bring-up in M2, per-hart scheduling from M3.**
-   (Was: single-hart first, SMP at M5 — Joel rescoped M2 on
+   (Was: single-hart first, SMP at M5 — M2 was rescoped on
    2026-12-08, so per-hart state exists from the start instead
    of being retrofitted at M5.)
 6. **Every milestone runs the full gate, not just changed code.**
@@ -78,7 +78,7 @@ not re-litigate them; design them out.
   `RustV kernel: booting`, prompt `rustv> `, heap 16 MiB, Sv39
   identity map, UART0 `0x10000000`, PLIC `0xc000000`,
   virtio-mmio `0x10008000`, SBI timer, SYS_YIELD = 24, same
-  QEMU command Joel uses, same disk format.
+  QEMU command, same disk format.
 
 ## Milestones
 
@@ -118,7 +118,7 @@ not re-litigate them; design them out.
   (one 288-byte frame per trap on the kernel stack, full
   register set, compile-time offset asserts, handler runs with
   SIE off, `sret` restores SIE from SPIE).
-- Secondary-hart bring-up (Joel's rescope): per-hart stacks
+- Secondary-hart bring-up (the rescope): per-hart stacks
   (8 × 16 KiB from the old 64 KiB boot stack), boot-hart
   election via `BOOT_STARTED` amoswap, secondaries spin on
   `BSS_READY`, SBI HSM `hart_start` probe (skip failures, never
@@ -133,7 +133,7 @@ not re-litigate them; design them out.
   (1000 ms)` … `uptime 22300 ticks (223000 ms)`). ELF
   1,435,864 B, SHA
   `fce9fb377b40c263a5359d6fffe5479d3a630c646ecee96a9585b68aefbb57a1`.
-  **On-box check DONE 2026-12-08 ~15:26 MST (Joel, real QEMU,
+  **On-box check DONE 2026-12-08 ~15:26 MST (real QEMU,
   -smp 4, M3 build):** `riscv: hart 1/2/3 up`, `smp: 4 harts
   up` proven; the emulator's HSM limit is sandbox-only.
 - Depends on: M1.
@@ -185,12 +185,11 @@ not re-litigate them; design them out.
   `0x200000`, so claim() read context 2, returned IRQ 0,
   and a UART interrupt re-fired forever. The unit test
   encoded the same wrong value; both fixed.
-- **On-box proof 2026-12-08 ~15:26 MST (Joel, real QEMU,
+- **On-box proof 2026-12-08 ~15:26 MST (real QEMU,
   -smp 4, 109 s / 10,900 ticks):** `smp: 4 harts up`, init
   pid 3, sh pid 4, hello pid 5, `hello: sent 16 bytes to
   pid 4`, `ipc: hello from pid 5`, `init: hello exited
-  (code 0)`, prompt `rustv> `, **zero faults**. (Joel booted
-  the live target path; the versioned M3 copy above is the
+  (code 0)`, prompt `rustv> `, **zero faults**. (The live target path was booted; the versioned M3 copy above is the
   same gated build.) `compositor`/`terminal` ENOENT is
   expected (no disk attached, M4 not done) — not a bug.
   Owed on-box: typing `help` at the real prompt (the sandbox
@@ -262,7 +261,7 @@ not re-litigate them; design them out.
   session: the emulator's options must come BEFORE the kernel
   path on its command line, or they are silently treated as
   program arguments — `run-qemu.sh` had the same order bug.)
-- **Owed on-box (Joel, real QEMU, with disk, `-smp 4`):**
+- **Owed on-box (real QEMU, with disk, `-smp 4`):**
   the full M4 boot (disk mount, GPU display, all four
   services, shell typing), plus virtio-input event delivery
   (the emulator has no stdin→virtio-input path) and the real
@@ -344,14 +343,13 @@ not re-litigate them; design them out.
   are the same ones the local path takes). The first
   120-second boot attempt looked stalled at `init: starting
   compositor` — it was not stalled, the emulator is just
-  slow; the 300-second run completed. **Owed on-box (Joel,
-  real QEMU, with disk, `-smp 4`):** the full M5 boot —
+  slow; the 300-second run completed. **Owed on-box (real QEMU, with disk, `-smp 4`):** the full M5 boot —
   `riscv: hart 1/2/3 timer armed`, per-hart uptime lines,
   tasks spread across harts, `hello: sent 16 bytes to pid
   4` + `ipc: hello from pid 5` proving cross-hart IPC,
   shell typing. That boot is the real M5 proof.
 - Depends on: M4 (M2's bring-up proven under `-smp 4` on
-  Joel's box first — the sandbox emulator does not start
+  the reference machine first — the sandbox emulator does not start
   secondaries).
 
 ### M6 — Init manifests + initctl + seat handoff — DONE, gated 2026-12-09 ~00:35 MST
@@ -420,8 +418,8 @@ not re-litigate them; design them out.
   `/tmp/m6-boot6.log` (diagnostic kernel, identical except
   temporary map-check lines). The emulator does not start secondaries and has no
   stdin→virtio-input path, so `-smp 4` spread, real-QEMU
-  virtio behaviour and on-box typing stay owed — Joel's
-  on-box QEMU check with disk, `-smp 4`, typed `help`/`ls` +
+  virtio behaviour and on-box typing stay owed — the
+  on-machine QEMU check with disk, `-smp 4`, typed `help`/`ls` +
   `msg 3 initctl status`.
 - Sandbox limit found and fixed in the sandbox (NOT a kernel
   bug): the emulator's default RAM is 128 MiB
@@ -542,12 +540,12 @@ not re-litigate them; design them out.
   are proven only by host tests against the simulated GPU's
   framebuffer bytes — no frame was ever seen on a screen
   here. The real visible proof (frames on QEMU's GTK window,
-  terminal text rendering) is owed on Joel's box. The M5
+  terminal text rendering) is owed on the reference machine. The M5
   secondary-hart timer/IPI issue is still unresolved on
   real QEMU (diag1 boot owed): on real QEMU, services placed
   on secondary harts may not run, which would black-screen
   the on-box boot the same way M5 did — do not claim the
-  display is proven until Joel's on-box boot says so.
+  display is proven until the on-machine boot says so.
 - Known gap, out of scope (needs a compositor change in
   the off-limits old tree): the compositor renders a fixed
   1024×768 staging frame — on a 1280×800 display its first
@@ -562,7 +560,7 @@ not re-litigate them; design them out.
   copy with the M7 binary. The mislabelled file was deleted
   (identical bytes survive at the m7 path); the M6 binary
   is lost from the workspace — its source survives on
-  GitHub at head `1eb27a63`, and Joel may still hold a
+  GitHub at head `1eb27a63`, and a local copy may still exist: a
   downloaded copy. The script's default is now m7, with a
   header warning to update it every milestone or pass the
   name explicitly.
@@ -715,7 +713,7 @@ not re-litigate them; design them out.
   (Discover → Offer → Request → Ack → bound, then an
   ICMP echo round-trip with a 20 ms RTT, in
   `netstack::tests`). The real proof — a DHCP lease + a
-  ping to the QEMU gateway (10.0.2.2) on Joel's box — is
+  ping to the QEMU gateway (10.0.2.2) on the reference machine — is
   owed on-box. The M5 secondary-hart timer/IPI issue is
   still unresolved on real QEMU (diag1 boot owed): on
   real QEMU, services placed on secondary harts may not
@@ -723,7 +721,7 @@ not re-litigate them; design them out.
   way M5 did.
 - DNS (UDP/53) NOT built — recorded as the next step,
   after the on-box DHCP/ping proof. No lease renewal in
-  M8 (also next). No GitHub push (M7/M8 unpushed; Joel's
+  M8 (also next). No GitHub push (M7/M8 unpushed; maintainer
   approval needed).
 
 ## Process
@@ -731,15 +729,15 @@ not re-litigate them; design them out.
 - One milestone at a time; each runs the full gate
   (`cargo test --lib` + `cargo build --target
   riscv64gc-unknown-none-elf` + boot to its target state).
-- No push to GitHub until Joel approves, and only a clean
+- No push to GitHub until maintainer approval is given, and only a clean
   tree (no diagnostic instrumentation).
-- On-box checks by Joel are the verdict on boot/visual work;
+- On-machine checks are the verdict on boot/visual work;
   sandbox emulator checks are reported as such, never as
   on-box proof.
 
 ## Addendum (2026-12-12, RustV worker) — HAL merge, not a milestone
 
-The milestone history above is Joel's and is unchanged. This
+The milestone history above is the project's and is unchanged. This
 addendum records a merge, so the next reader is not confused by
 two lines of development:
 
@@ -760,15 +758,15 @@ two lines of development:
   lines good, seat + net ready, ticks to 400, zero FAULTs;
   diag boot shows hart 0's lines only (the emulator's HSM never
   starts secondaries). Sandbox proof only, as always.
-- Still owed on Joel's box, unchanged by the merge: the M5
+- Still owed on the reference machine, unchanged by the merge: the M5
   diag boot on real QEMU `-smp 4`; display frames in QEMU's
   GTK window; DHCP lease + ping 10.0.2.2. DNS and DHCP lease
   renewal remain the next networking steps, after the on-box
   proof.
-- Decision pending (Erin/Joel): whether and when `hal-m7m8`
+- Decision pending (maintainers): whether and when `hal-m7m8`
   merges back to `main` and pushes. The diag instrumentation
   stays feature-off in normal builds; per Process, a push
-  wants a clean tree and Joel's approval.
+  wants a clean tree and maintainer approval.
 
 ## Addendum (2026-12-22) — sh rewritten in the fresh tree
 
@@ -805,15 +803,15 @@ On-box QEMU proof owed. Local only, unpushed.
 
 ## Addendum (2026-12-26) — local rounds, unpushed
 
-Four local rounds on Joel's "rounds till stop" order; no
-push (Joel's word + lock still owed), baseline gate first
+Four local rounds on a "rounds till stop" instruction; no
+push (maintainer approval plus lock still owed), baseline gate first
 (8/8, 270/270 plain + diag, 8 clippy warnings):
 
 1. `hello.txt` self-test accepts either greeting
    (`Hello from RustV!` or the shared disk's
    `Hello from RustOS!`, exact-match otherwise, prints
    which it read) — the accept-either option prepared
-   2026-12-22, applied locally; Joel can still veto.
+   2026-12-22, applied locally; the change can still be vetoed.
    `kernel/src/fs.rs`, +1 test.
 2. Init built-in fallback manifest now matches
    `services.toml`: `net` added (six services, same
@@ -835,14 +833,14 @@ Gate after: 274/274 (kernel 154). Still owed on-box:
 QEMU `-smp 4` boot (hello line now OK on the RustOS
 disk, six services, DHCP lease), sh `fault` isolation
 (per-task roots still scoped only in
-`proactivity/rustv-isolation/PLAN.md`, Joel's go owed),
+`proactivity/rustv-isolation/PLAN.md`, maintainer approval owed),
 display frames, M5 diag boot.
 
 ## Addendum (2026-12-27) — DNS + IP byte-order seam, local round
 
-One local round, no push (Joel's word + lock still owed),
+One local round, no push (maintainer approval plus lock still owed),
 baseline gate first (8/8, 274/274). Held items untouched:
-sh `fault` isolation still needs Joel's go, not built.
+sh `fault` isolation still needs maintainer approval, not built.
 
 1. **IP byte-order seam fixed (latent M8 bug).** Kernel
    addresses are `ip4` order (first octet low byte);
@@ -874,7 +872,7 @@ sh `fault` isolation still needs Joel's go, not built.
    service `resolve <name>` (`msg 3 net resolve
    example.com` → `net: example.com is <ip>`). sh's
    fourteen-builtin contract left alone; a shell
-   `resolve` builtin is a follow-up if Joel wants it.
+   `resolve` builtin is a follow-up if requested.
 
 Gate after: 8/8, 284/284 plain + diag (kernel 163, net 5;
 +10 tests: 8 stack, 1 netstack fake-peer end-to-end
@@ -892,11 +890,11 @@ frames, M5 diag boot.
 
 ## Addendum (2026-12-29) — gateway-routed ping + ping-by-name, local round
 
-One local round, no push (Joel's word + lock still owed),
+One local round, no push (maintainer approval plus lock still owed),
 baseline gate first (8/8, 284/284). Held items untouched:
-sh `fault` isolation still needs Joel's go; sh's
+sh `fault` isolation still needs maintainer approval; sh's
 fourteen-builtin contract left alone — a shell `resolve`
-builtin (14 vs 15) is still Joel's decision, worked
+builtin (14 vs 15) is still a maintainer decision, worked
 around, not decided.
 
 The gap DNS left: `resolve` returns an address that is
@@ -942,11 +940,11 @@ example.com`, display frames, M5 diag boot.
 
 ## Addendum (2026-12-29) — sleep_until timed wait, local round
 
-One local round, no push (Joel's word + lock still owed),
+One local round, no push (maintainer approval plus lock still owed),
 baseline gate first (8/8, 289/289). Held items untouched:
-sh `fault` isolation still needs Joel's go; sh's
+sh `fault` isolation still needs maintainer approval; sh's
 fourteen-builtin contract left alone (14 vs 15 still
-Joel's decision).
+a maintainer decision).
 
 The documented next step since M6: init's supervisor loop
 was try_recv + yield per pass, burning roughly one quantum
@@ -996,12 +994,12 @@ promptly while init sleeps).
 
 ## Addendum (2026-12-29) — net service blocks/sleeps, local round
 
-One local round, no push (Joel's word + lock still owed),
+One local round, no push (maintainer approval plus lock still owed),
 baseline gate first (8/8, 291/291 — re-verified this round;
 the sleep_until round above had landed in-tree with its
 build + docs, only its worker report was lost). Held items
-untouched: sh `fault` isolation still needs Joel's go; sh's
-fourteen-builtin contract left alone (14 vs 15 still Joel's
+untouched: sh `fault` isolation still needs maintainer approval; sh's
+fourteen-builtin contract left alone (14 vs 15 still a maintainer
 decision, sh not touched at all this round).
 
 The follow-on sleep_until made possible: the net service
@@ -1026,7 +1024,7 @@ scheduler round while idle, yield between ping/DNS polls).
 Not done, deliberately: sh/compositor/terminal input loops
 still yield-poll `input_poll` — input IRQs have no sleeper
 wake path yet, so sleeping there would add key latency;
-that wake path is the next kernel step if Joel wants it.
+that wake path is the next kernel step if requested.
 
 Gate after: 8/8, 292/292 plain + diag (net 7; +1 test:
 poll deadline one-tick/saturating), clippy clean host +
@@ -1043,11 +1041,11 @@ blocked idle, and initctl stop/start of net still works
 
 ## Addendum (2026-12-29) — input_wait, local round
 
-One local round, no push (Joel's word + lock still owed),
+One local round, no push (maintainer approval plus lock still owed),
 baseline gate first (8/8, 292/292). Held items untouched:
-sh `fault` isolation still needs Joel's go; sh's
+sh `fault` isolation still needs maintainer approval; sh's
 fourteen-builtin contract left alone (14 vs 15 still
-Joel's decision). No Linux kernel anything — a RustV-native
+a maintainer decision). No Linux kernel anything — a RustV-native
 wait, not poll/epoll.
 
 The last yield-pollers: compositor/terminal/sh spun
@@ -1109,9 +1107,9 @@ window, and idle CPU with compositor/terminal/sh blocked.
 
 ## Addendum (2026-12-29) — sleep_ms, last yield loops, local round
 
-One local round, no push (Joel's word + lock still owed),
+One local round, no push (maintainer approval plus lock still owed),
 baseline gate first (8/8, 295/295). Held items untouched:
-sh `fault` isolation still needs Joel's go; sh's
+sh `fault` isolation still needs maintainer approval; sh's
 fourteen-builtin contract left alone. No Linux kernel
 anything.
 
@@ -1162,4 +1160,110 @@ identical boot; not a regression from the tick sleeps.
 Still owed on-box, same one boot as above (QEMU `-smp 4`,
 DHCP, net status/ping/resolve, display frames, M5 diag,
 GTK wake latency, idle CPU) — plus now: shutdown park
-idle CPU if Joel ever exercises `initctl` shutdown.
+idle CPU if `initctl` shutdown is ever exercised.
+
+## Addendum (2026-12-30) — ICMP error fast-fail, local round
+
+One local round, no push (maintainer approval plus lock still owed),
+base head `9017b05d` verified against the snapshot sync
+record. Held items untouched: sh `fault` isolation still
+needs maintainer approval; sh's fourteen-builtin contract left alone
+(sh not touched at all). No Linux kernel anything.
+
+`rx_icmp` dropped every packet with a non-zero code, so
+ICMP errors never reached the stack: a gateway's
+destination-unreachable left an off-link ping hanging to
+its full timeout, and a DNS server with nothing on port
+53 cost the whole query timeout plus retransmits. Now:
+
+1. **`rx_icmp_error`** (kernel `stack.rs`): destination-
+   unreachable (3) and time-exceeded (11) fast-fail the
+   in-flight ping/DNS query they quote. The RFC 792 quote
+   (original IP header + 8 bytes) is the filter, the way
+   the xid is for DHCP: quoted source must be our lease
+   address, quoted destination/protocol and echo id+seq
+   (ping) or UDP client/server ports (DNS) must be the
+   exact packet sent. The error's sender is unchecked —
+   a gateway reporting for an off-link target is the
+   normal case. Only `Waiting` can be failed; in
+   `ArpWait` nothing was sent, so a quote cannot be ours.
+2. **Errno table** (`icmp_error_errno`, host-pinned):
+   net-unreachable codes 0/6 → `-ENETUNREACH`, port-
+   unreachable code 3 → new `-ECONNREFUSED` (111, kernel
+   + proto + `errno_name`), every other unreachable code
+   and time-exceeded → `-EHOSTUNREACH`. The net service
+   names it in both error lines ("connection refused" /
+   "DNS server refused the query").
+
+Gate after: 8/8, 298/298 plain + diag (kernel 171;
++2 tests: ping unreachable fast-fails with a wrong-seq
+quote ignored first, DNS port-unreachable is
+`-ECONNREFUSED` with a wrong-port quote ignored first;
+errno table pinned in the ping test), clippy clean host
++ target. Ordered build
+`builds/rustv-2026-12-30-icmp-error` (22,216,192 B,
+SHA256 `5af37112…83a8`, all 8 userspace ELFs embedded,
+both refused strings verified in the ELF). Sandbox boot
+(rv64-emu release `--kernel`, disk copy): six services
+up, typed `help`/`echo` answered, zero FAULTs, idled to
+host timeout (the emulator has no net device, so the
+ICMP path itself is fake-peer host proof only). Still
+owed on-box, same one boot as above (QEMU `-smp 4`,
+DHCP, net status/ping/resolve, display frames, M5 diag,
+GTK wake latency, idle CPU) — plus now: ping an
+unreachable off-link address and watch it fail fast
+with host/network unreachable instead of timing out.
+
+## Addendum (2026-12-30) — initctl strict arity, local round
+
+One local round, no push. Held items untouched; no Linux
+kernel anything. `initctl::parse_command` silently ignored
+trailing words, so `shutdown now` shut down and
+`stop sh extra` stopped sh. Arity is now strict (the same
+trailing-junk rejection net's `parse_ip` applies): every
+verb takes exactly its documented arguments, a trailing
+word rejects the whole command to usage, and surrounding
+whitespace still parses. Assertions added inside the
+existing parse test (missing-name `stop`/`restart`,
+trailing-word rejections, whitespace), so the test count
+is unchanged: initctl 2/2 targeted, tree still 298/298.
+
+## Addendum (2026-12-31) — net strict arity, local round
+
+One local round, no push (maintainer approval plus lock/reconcile
+still owed), base head `9017b05d` + the 2026-12-30 local
+ICMP/initctl rounds. Held items untouched; no Linux
+kernel anything; sh not touched.
+
+The net service parsed mailbox text by prefix, so
+`resolve example.com extra` sent `example.com extra` to
+DNS (kernel `-EINVAL`, "bad name") and
+`ping 10.0.2.2 extra` reported a bad address instead of
+usage. Now `net::parse_command` is strict arity, the
+same rule initctl got 2026-12-30: exactly
+`ping <ip|name>` / `resolve <name>` / `status`, a
+trailing word rejects to usage and never executes,
+whitespace shape stays forgiving. Gate counts in
+`scripts/gate-diag.sh` updated: net 7 → 8, tree
+298 → 299 (full-gate re-run recorded in the round
+report; targeted net 8/8 first).
+
+## Addendum (2027-01-01) — init exit-notification strict arity, local round
+
+One local round, no push (maintainer approval plus lock/reconcile
+still owed), base head `9017b05d` + the 2026-12-30/31
+local rounds. Held items untouched; no Linux kernel
+anything; sh not touched.
+
+`init::parse_exit` accepted trailing words, so a payload
+like `exit 5 0 extra` was treated as a kernel exit
+notification and could restart a service. The kernel
+sends exactly `exit {pid} {code}`; now strict arity, the
+same rule initctl/net `parse_command` got 2026-12-30/31:
+a fourth word rejects the whole payload, negative codes
+stay readable. Assertions added inside the existing
+parse test, count unchanged: init 7/7, tree still
+299/299 (`cargo test --lib`), clippy clean on
+`rustv-init`. On-box proof rides the same owed QEMU
+`-smp 4` boot (services up, stop/start a service and
+watch init restart it from the real notification).

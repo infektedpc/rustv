@@ -152,6 +152,7 @@ pub fn ping_error_line(ip: u32, err: i64) -> String {
         rustv_proto::ENETUNREACH => "network unreachable",
         rustv_proto::EHOSTUNREACH => "host unreachable",
         rustv_proto::ETIMEDOUT => "request timed out",
+        rustv_proto::ECONNREFUSED => "connection refused",
         rustv_proto::EBUSY => "a ping is already running",
         _ => "error",
     };
@@ -168,12 +169,41 @@ pub fn dns_error_line(name: &str, err: i64) -> String {
         rustv_proto::ENETUNREACH => "network unreachable",
         rustv_proto::EHOSTUNREACH => "DNS server unreachable",
         rustv_proto::ETIMEDOUT => "request timed out",
+        rustv_proto::ECONNREFUSED => "DNS server refused the query",
         rustv_proto::ENOENT => "no such host",
         rustv_proto::EINVAL => "bad name",
         rustv_proto::EBUSY => "a query is already running",
         _ => "error",
     };
     format!("net: resolve {name}: {why} (errno {err})")
+}
+
+/// One parsed mailbox command. Arity is strict, like
+/// initctl's `parse_command`: a trailing word rejects the
+/// whole command to usage, so `resolve example.com extra`
+/// never sends `example.com extra` to DNS and
+/// `ping 10.0.2.2 extra` is a usage error, not a bad
+/// address. Surrounding/repeated whitespace still parses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetCommand<'a> {
+    Ping(&'a str),
+    Resolve(&'a str),
+    Status,
+}
+
+pub fn parse_command(text: &str) -> Option<NetCommand<'_>> {
+    let mut parts = text.split_whitespace();
+    let verb = parts.next()?;
+    let arg = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    match (verb, arg) {
+        ("ping", Some(arg)) => Some(NetCommand::Ping(arg)),
+        ("resolve", Some(arg)) => Some(NetCommand::Resolve(arg)),
+        ("status", None) => Some(NetCommand::Status),
+        _ => None,
+    }
 }
 
 /// How long to sleep between ping/DNS polls: one timer tick
@@ -238,14 +268,14 @@ impl Net {
             return;
         };
         let text = text.trim();
-        if let Some(rest) = text.strip_prefix("ping ") {
-            self.on_ping(rest.trim());
-        } else if let Some(rest) = text.strip_prefix("resolve ") {
-            self.on_resolve(rest.trim());
-        } else if text == "status" {
-            self.on_status();
-        } else if !text.is_empty() {
-            rt::print("net: usage: ping <ip|name> | resolve <name> | status\n");
+        match parse_command(text) {
+            Some(NetCommand::Ping(arg)) => self.on_ping(arg),
+            Some(NetCommand::Resolve(arg)) => self.on_resolve(arg),
+            Some(NetCommand::Status) => self.on_status(),
+            None if !text.is_empty() => {
+                rt::print("net: usage: ping <ip|name> | resolve <name> | status\n");
+            }
+            None => {}
         }
     }
 
@@ -450,6 +480,8 @@ mod tests {
             .contains("no net device"));
         assert!(ping_error_line(0x0a000202, -rustv_proto::EHOSTUNREACH)
             .contains("host unreachable"));
+        assert!(ping_error_line(0x0a000202, -rustv_proto::ECONNREFUSED)
+            .contains("connection refused"));
         assert!(ping_error_line(0x0a000202, -999).contains("error"));
         // The line carries the `net: ` prefix and the errno.
         let line = ping_error_line(0x0a000202, -rustv_proto::ENODEV);
@@ -477,6 +509,33 @@ mod tests {
     }
 
     #[test]
+    fn parse_command_is_strict_arity() {
+        assert_eq!(
+            parse_command("ping 10.0.2.2"),
+            Some(NetCommand::Ping("10.0.2.2"))
+        );
+        assert_eq!(
+            parse_command("resolve example.com"),
+            Some(NetCommand::Resolve("example.com"))
+        );
+        assert_eq!(parse_command("status"), Some(NetCommand::Status));
+        // Trailing words reject to usage, never execute.
+        assert_eq!(parse_command("ping 10.0.2.2 extra"), None);
+        assert_eq!(parse_command("resolve example.com extra"), None);
+        assert_eq!(parse_command("status please"), None);
+        // Missing argument / unknown verb / empty.
+        assert_eq!(parse_command("ping"), None);
+        assert_eq!(parse_command("resolve"), None);
+        assert_eq!(parse_command("explode x"), None);
+        assert_eq!(parse_command(""), None);
+        // Whitespace shape is still forgiving.
+        assert_eq!(
+            parse_command("  ping   example.com  "),
+            Some(NetCommand::Ping("example.com"))
+        );
+    }
+
+    #[test]
     fn poll_wait_is_one_kernel_tick() {
         // The saturation arithmetic moved to rt::sleep_deadline
         // (pinned there); what net owns is the cadence: one
@@ -494,6 +553,8 @@ mod tests {
             .contains("no net device"));
         assert!(dns_error_line("bad name!", -rustv_proto::EINVAL)
             .contains("bad name"));
+        assert!(dns_error_line("example.com", -rustv_proto::ECONNREFUSED)
+            .contains("refused"));
         let line = dns_error_line("example.com", -rustv_proto::ETIMEDOUT);
         assert!(line.starts_with("net: resolve example.com: "), "{line}");
         assert!(line.contains("(errno -110)"), "{line}");

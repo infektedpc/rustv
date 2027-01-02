@@ -9,7 +9,7 @@
 //! fed by `task_list`, mouse pointer, click-to-focus via
 //! `focus_set`. Panel layout/colours were unrecoverable —
 //! rebuilt in the old shape (task names, focused marked)
-//! with scale-2 bold text for Joel's eyesight.
+//! with scale-2 bold text for accessibility.
 //!
 //! Deliberate upgrades over the old compositor, all free:
 //!
@@ -30,8 +30,18 @@
 //!
 //! Geometry is parity 1024×768: on a larger display the
 //! frame lands top-left (kernel gap 8, `SYS_FB_INFO`, is a
-//! separate scoped step). No Linux anything (Joel
+//! separate scoped step). No Linux anything (decision of
 //! 2026-12-08): only RustV's syscall surface via `rustv-rt`.
+//!
+//! Function and UI map: `main` runs the frame loop —
+//! `scan_surfaces` discovers client windows, `read_surface`
+//! copies each one in, `draw_order`/`hit_test` decide stacking
+//! and click targets, `Pointer::apply` tracks the mouse,
+//! `parse_panel` turns `task_list` output into the task panel,
+//! and `compose` draws surfaces, panel, and pointer into the
+//! staging framebuffer that `fb_blit` presents. This is the
+//! only program that talks to the display directly; every
+//! other UI program reaches the screen through it.
 
 #![no_std]
 
@@ -165,6 +175,7 @@ pub struct Pointer {
 }
 
 impl Pointer {
+    /// Pointer centred on screen, button released.
     pub fn new() -> Self {
         Self {
             x: (SCREEN_W / 2) as i32,

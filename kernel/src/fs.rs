@@ -698,10 +698,10 @@ pub fn fs_close(_file: OpenFile) {}
 /// `Hello from RustOS!`; a regenerated RustV disk says
 /// `Hello from RustV!`. Accepting either keeps the self-test
 /// an exact-match read-path proof on both images instead of
-/// failing every boot on the disk Joel actually has. Which
+/// failing every boot on the disk actually in use. Which
 /// string was read is printed, so the boot line still says
 /// which disk booted. (Accept-either was the prepared option
-/// awaiting Joel's call, 2026-12-22; applied locally
+/// awaiting a maintainer decision, 2026-12-22; applied locally
 /// 2026-12-26, revert is this one predicate.)
 pub fn hello_content_ok(bytes: &[u8]) -> bool {
     bytes == b"Hello from RustV!\n" || bytes == b"Hello from RustOS!\n"

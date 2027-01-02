@@ -33,26 +33,34 @@ use rustv_rt as rt;
 
 /// Parse a command line (`status`, `stop sh`, …) into an
 /// `InitMsg`. `None` prints the usage instead.
+///
+/// Arity is strict: a trailing word rejects the whole
+/// command, so `shutdown now` or `stop sh extra` can never
+/// silently execute as `shutdown` / `stop sh` (the same
+/// strictness net's `parse_ip` applies to trailing junk).
 pub fn parse_command(cmd: &str) -> Option<InitMsg> {
     let mut parts = cmd.split_whitespace();
-    match parts.next()? {
-        "status" => match parts.next() {
-            Some(name) => Some(InitMsg::StatusOne {
-                name: name.to_string(),
-            }),
-            None => Some(InitMsg::Status),
-        },
-        "start" => Some(InitMsg::Start {
-            name: parts.next()?.to_string(),
+    let verb = parts.next()?;
+    let name = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    match (verb, name) {
+        ("status", None) => Some(InitMsg::Status),
+        ("status", Some(name)) => Some(InitMsg::StatusOne {
+            name: name.to_string(),
         }),
-        "stop" => Some(InitMsg::Stop {
-            name: parts.next()?.to_string(),
+        ("start", Some(name)) => Some(InitMsg::Start {
+            name: name.to_string(),
         }),
-        "restart" => Some(InitMsg::Restart {
-            name: parts.next()?.to_string(),
+        ("stop", Some(name)) => Some(InitMsg::Stop {
+            name: name.to_string(),
         }),
-        "session-switch" => Some(InitMsg::SessionSwitch),
-        "shutdown" => Some(InitMsg::Shutdown),
+        ("restart", Some(name)) => Some(InitMsg::Restart {
+            name: name.to_string(),
+        }),
+        ("session-switch", None) => Some(InitMsg::SessionSwitch),
+        ("shutdown", None) => Some(InitMsg::Shutdown),
         _ => None,
     }
 }
@@ -193,8 +201,18 @@ mod tests {
         assert_eq!(parse_command("session-switch"), Some(InitMsg::SessionSwitch));
         assert_eq!(parse_command("shutdown"), Some(InitMsg::Shutdown));
         assert_eq!(parse_command("start"), None, "start needs a name");
+        assert_eq!(parse_command("stop"), None, "stop needs a name");
+        assert_eq!(parse_command("restart"), None, "restart needs a name");
         assert_eq!(parse_command("explode"), None);
         assert_eq!(parse_command(""), None);
+        // Strict arity: trailing words reject, never execute.
+        assert_eq!(parse_command("shutdown now"), None);
+        assert_eq!(parse_command("session-switch please"), None);
+        assert_eq!(parse_command("stop sh extra"), None);
+        assert_eq!(parse_command("status sh extra"), None);
+        assert_eq!(parse_command("start sh now"), None);
+        // Surrounding whitespace is still fine.
+        assert_eq!(parse_command("  status  "), Some(InitMsg::Status));
     }
 
     #[test]

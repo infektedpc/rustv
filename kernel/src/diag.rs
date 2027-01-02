@@ -1,8 +1,8 @@
 //! M5 diagnostic dump — feature-gated (`diag-m5`), NOT part of any milestone gate.
 //!
 //! The M5 secondary-hart timer/IPI issue, as recorded in
-//! `README.md` ("Known open items"): under `-smp 4` on Joel's
-//! real QEMU the display goes black and sh/hello/compositor
+//! `README.md` ("Known open items"): under `-smp 4` on a
+//! real QEMU installation the display goes black and sh/hello/compositor
 //! never run — secondary harts appear never to take a timer or
 //! IPI trap, so their schedulers never run.
 //!
@@ -29,7 +29,7 @@
 //!   it must be removed (or left feature-off) before any
 //!   milestone is called done.
 //!
-//! How to use it (Joel's box, real QEMU):
+//! How to use it (the reference machine, real QEMU):
 //! ```sh
 //! # Ordered build, but with the feature on the kernel step
 //! # only (build-ordered.sh itself takes no feature flag,

@@ -28,6 +28,16 @@
 //!
 //! Surface pixels are heap `Vec`s (at most 256 KiB each, 8
 //! surfaces max).
+//!
+//! Function and UI map: `fb_takeover` grants the compositor
+//! exclusive display ownership; `fb_blit` presents its composed
+//! frame; `surface_submit`/`surface_read`/`surface_destroy`
+//! move client windows (the terminal's grid included) between
+//! applications and the compositor; `focus_set` records which
+//! task receives keyboard input; `task_list` feeds the
+//! compositor's task panel; `on_task_death` releases a dead
+//! task's takeover, focus, and surfaces so the UI never points
+//! at a task that no longer exists.
 
 extern crate alloc;
 

@@ -20,7 +20,7 @@
 //! 4. No diagnostic check macros in the hot path. Clean code
 //!    first; the gate is the test suite + boot.
 //! 5. Hart bring-up in M2, per-hart scheduling from M3. (Was:
-//!    single-hart first, SMP at M5 — Joel rescoped M2, 2026-12-08,
+//!    single-hart first, SMP at M5 — M2 was rescoped, 2026-12-08,
 //!    so per-hart state exists from the start instead of being
 //!    retrofitted.)
 //! 6. Every milestone runs the full gate, not just changed code.
